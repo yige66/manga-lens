@@ -35,17 +35,109 @@ async function checkKeyboard(page) {
       return {
         id: el.id, hit: document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)?.id,
         visible: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= bottom + 1,
+        target: rect.width >= 44 && rect.height >= 44,
         outlined: parseFloat(style.outlineWidth) >= 2,
         still: !switchMotion && style.transitionDuration === "0s"
       };
     });
-    assert.deepEqual(focus, { id, hit: id, visible: true, outlined: true, still: true }, page.url() + " #" + id);
+    assert.deepEqual(focus, { id, hit: id, visible: true, target: true, outlined: true, still: true }, page.url() + " #" + id);
     if (id === "enabled") await page.keyboard.press("Space");
   }
   await page.click("#restore");
   assert.match(await page.innerText("#status"), /清空密钥/);
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   return ids.length;
+}
+
+/** Exercise actual focus, scrolling, validation and persistence through the built options page. */
+async function checkEditors(page, worker, width) {
+  await worker.evaluate(() => chrome.storage.local.set({
+    targetLang: "x-custom", sourceLang: "en", glossary: [{ from: "Moon", to: "月" }]
+  }));
+  await page.setViewportSize({ width, height: 600 });
+  await page.reload();
+  await page.waitForSelector("#save:enabled");
+  const input = page.getByRole("combobox", { name: "译文语言" });
+  const list = page.getByRole("listbox", { name: "译文语言" });
+  const focus = () => page.evaluate(() => document.activeElement.id);
+  assert.equal(await input.inputValue(), "x-custom");
+  await input.click();
+  assert.equal(await list.getByRole("option").count(), 14);
+  assert(await list.evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return r.top >= 0 && r.bottom <= document.querySelector("footer").getBoundingClientRect().top &&
+      r.left >= 0 && r.right <= innerWidth && el.scrollWidth <= el.clientWidth &&
+      [...el.children].every(item => item.getBoundingClientRect().height >= 44);
+  }));
+  await input.press("Tab");
+  assert.equal(await focus(), "addTerm", "Tab past the expanded scrollable list");
+  assert(await list.isHidden());
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await focus(), "targetLang");
+  await input.fill("繁");
+  assert.equal(await list.getByRole("option").count(), 1);
+  await input.press("Escape");
+  assert.equal(await input.inputValue(), "x-custom");
+  await input.fill("English");
+  await list.getByRole("option", { name: /English/ }).click();
+  assert.equal(await input.inputValue(), "en");
+  await input.fill("zh");
+  await input.press("ArrowDown");
+  await input.press("ArrowDown");
+  assert.equal(await input.getAttribute("aria-activedescendant"), await list.getByRole("option", { selected: true }).getAttribute("id"));
+  await input.press("Enter");
+  assert.equal(await input.inputValue(), "zh-TW");
+  assert.equal(await focus(), "targetLang");
+  await input.press("Tab");
+  assert.equal(await focus(), "addTerm");
+  assert(await page.getByRole("button", { name: "添加", exact: true }).isVisible());
+  const dialog = page.getByRole("dialog", { name: "添加词条", exact: true });
+  for (const action of ["Escape", "backdrop", "cancel"]) {
+    await page.keyboard.press("Enter");
+    await dialog.waitFor();
+    assert.equal(await focus(), "termFrom");
+    await page.fill("#termFrom", "Unsubmitted");
+    await page.keyboard.press("Control+s");
+    assert.equal((await worker.evaluate(() => chrome.storage.local.get("targetLang"))).targetLang, "x-custom");
+    if (action === "backdrop") await page.mouse.click(2, 2);
+    else if (action === "cancel") await dialog.getByRole("button", { name: "取消" }).click();
+    else await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(await focus(), "addTerm");
+    assert.equal(await page.inputValue("#glossary"), "Moon=月");
+  }
+  await page.keyboard.press("Enter");
+  await dialog.waitFor();
+  assert(await dialog.evaluate(el => el.matches(":modal") && el.scrollWidth <= el.clientWidth &&
+    [...el.querySelectorAll("input,button")].every(item => {
+      const r = item.getBoundingClientRect();
+      return r.left >= 0 && r.right <= innerWidth && r.width >= 44 && r.height >= 44;
+    })));
+  await page.keyboard.press("Enter");
+  assert.match(await dialog.getByRole("alert").innerText(), /填写原文/);
+  await page.fill("#termFrom", "moon");
+  await page.keyboard.press("Tab");
+  assert.equal(await focus(), "termTo");
+  await page.fill("#termTo", "星");
+  await page.keyboard.press("Enter");
+  assert.match(await dialog.getByRole("alert").innerText(), /已存在/);
+  assert.equal(await focus(), "termFrom");
+  await page.fill("#termFrom", "Star");
+  await page.keyboard.press("Enter");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await focus(), "addTerm");
+  assert.equal(await page.innerText("#termCount"), "2 组");
+  assert.match(await page.innerText("#status"), /已添加/);
+  await page.keyboard.press("Control+s");
+  await page.waitForFunction(() => document.querySelector("#status").textContent === "已保存");
+  const stored = await worker.evaluate(() => chrome.storage.local.get(["sourceLang", "targetLang", "glossary"]));
+  assert.deepEqual(stored, {
+    sourceLang: "auto", targetLang: "zh-TW", glossary: [{ from: "Moon", to: "月" }, { from: "Star", to: "星" }]
+  });
+  await page.reload();
+  await page.waitForSelector("#save:enabled");
+  assert.equal(await input.inputValue(), "zh-TW");
+  assert.equal(await page.inputValue("#glossary"), "Moon=月\nStar=星");
 }
 
 /** A text-free scan completes with zero coverage. A blank image that could
@@ -65,10 +157,43 @@ async function checkImageFeedback(worker) {
       return route.fulfill({ contentType: "image/png", body: PNG.sync.write(page) });
     }
     if (path !== "/paper" && path !== "/blank") return route.fulfill({ status: 404 });
-    return route.fulfill({ contentType: "text/html", body: `<!doctype html><body style="margin:0"><img src="${path}.png"></body>` });
+    return route.fulfill({ contentType: "text/html", body: `<!doctype html><body style="margin:0;--target:5px"><img src="${path}.png"></body>` });
   });
   const button = reader.locator(".translate-button");
   await reader.goto("http://127.0.0.1/paper");
+  await reader.emulateMedia({ reducedMotion: "reduce", forcedColors: "active" });
+  assert(await button.evaluate(el => el.getRootNode() instanceof ShadowRoot && el.offsetHeight >= 44 &&
+    el.offsetWidth >= 44 && getComputedStyle(el).transitionDuration === "0s"));
+  const card = reader.locator(".ml-text-translation");
+  const send = (state, translation) => worker.evaluate(async message => {
+    const [tab] = await chrome.tabs.query({ url: "http://127.0.0.1/paper" });
+    await chrome.tabs.sendMessage(tab.id, { type: "ML_SHOW_TEXT_TRANSLATION", text: "Hi", requestId: "qa", ...message });
+  }, { state, translation });
+  await send("loading", "正在翻译…");
+  assert.equal(await card.getAttribute("aria-busy"), "true");
+  await send("success", "<b>text</b>".repeat(300));
+  assert(await card.evaluate(el => {
+    const r = el.getBoundingClientRect(), body = el.querySelector(".ml-text-body");
+    return !body.querySelector("b") && body.scrollHeight > body.clientHeight &&
+      r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight;
+  }));
+  assert(await button.isHidden());
+  // Chromium puts the overflow region in the tab order when the text can scroll.
+  await reader.keyboard.press("Tab");
+  assert(await reader.locator(".ml-text-body").evaluate(el => el.matches(":focus-visible")));
+  await reader.keyboard.press("PageDown");
+  await reader.waitForFunction(() => document.querySelector("#manga-lens-host").shadowRoot.querySelector(".ml-text-body").scrollTop > 0);
+  await reader.keyboard.press("Tab");
+  const close = reader.getByRole("button", { name: "关闭译文" });
+  assert(await close.evaluate(el => el.matches(":focus-visible") && el.offsetWidth >= 44 && el.offsetHeight >= 44));
+  await reader.keyboard.press("Escape");
+  assert(await card.isHidden() && await button.isVisible());
+  await send("loading", "正在翻译…");
+  await send("error", "翻译失败：请求超时");
+  assert.equal(await card.getAttribute("data-state"), "error");
+  await reader.mouse.click(8, 400);
+  assert(await card.isHidden() && await button.isVisible());
+  await reader.emulateMedia({ forcedColors: "none" });
   await button.click();
   await reader.waitForFunction(() => document.images[0].dataset.mlCoverage);
   assert.equal(await reader.evaluate(() => JSON.parse(document.images[0].dataset.mlCoverage).translated), 0);
@@ -183,9 +308,12 @@ try {
   assert(await page.locator("#enabled").evaluate(el =>
     matchMedia("(forced-colors: active)").matches && getComputedStyle(el).appearance === "auto"));
   await page.screenshot({ path: resolve(run, "contrast.png") });
+  await checkEditors(page, worker, 360);
+  await page.emulateMedia({ forcedColors: "none", reducedMotion: "reduce" });
+  await checkEditors(page, worker, 1280);
   await checkImageFeedback(worker);
   assert.deepEqual(errors, []);
-  console.log(sizes.length * 2, "layouts,", stops, "Tab stops, glossary, shortcut, error, motion, contrast and image feedback verified.", run);
+  console.log(sizes.length * 2, "layouts,", stops, "Tab stops, languages, glossary dialog, shortcut, error, motion, contrast, selection and image feedback verified.", run);
 } finally {
   await context.close();
 }

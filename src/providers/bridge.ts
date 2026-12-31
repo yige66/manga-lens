@@ -1,4 +1,4 @@
-import type { BridgeProviderConfig, ProviderRequest, ProviderResult } from "../shared/contracts.js";
+import { DEFAULT_SETTINGS, type BridgeProviderConfig, type ProviderRequest, type ProviderResult } from "../shared/contracts.js";
 import { ProviderError, type ImageProvider } from "../shared/providers.js";
 import { validateConfig } from "../shared/validation.js";
 import { normalizeProviderPayload } from "./response.js";
@@ -22,10 +22,10 @@ export class BridgeProvider implements ImageProvider {
 
   validateConfig(config: BridgeProviderConfig): boolean { return validateConfig(config); }
 
-  async translateText(text: string): Promise<string> {
+  async translateText(text: string, targetLang = DEFAULT_SETTINGS.targetLang): Promise<string> {
     const response = await this.fetchImpl(`${this.config.baseUrl!.replace(/\/$/, "")}/translate-text`, {
       method: "POST", headers: { "content-type": "application/json" }, credentials: "omit",
-      body: JSON.stringify({ text }), signal: AbortSignal.timeout(this.config.timeoutMs)
+      body: JSON.stringify({ text, sourceLang: DEFAULT_SETTINGS.sourceLang, targetLang }), signal: AbortSignal.timeout(this.config.timeoutMs)
     });
     const payload = await readJson(response);
     if (!response.ok) throw errorFromHttp(response.status, payload);

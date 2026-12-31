@@ -1,0 +1,65 @@
+/* Extension documents and the two top-level shadow layers share these values.
+   Set them inside the shadow, so even host-page custom properties cannot bleed in. */
+:root, :host > * {
+  --ink: #121212;
+  --white: #fff;
+  --red: #ed002b;
+  --action: #dc0027;
+  --secondary: #4a4a4a;
+  --disabled: #555;
+  --muted: #ddd;
+  --rule: #bbb;
+  --ui-font: "Manga Lens Noto Sans SC", system-ui, sans-serif;
+  --bold: 800;
+  --slant: -7deg;
+  --target: 44px;
+  --frame: 4px solid var(--ink);
+  --control-border: 3px solid var(--ink);
+  --control-shadow: 3px 3px var(--ink);
+  --panel-shadow: 5px 5px var(--ink);
+  --accent-shadow: 3px 3px var(--red);
+  --dots: radial-gradient(circle, var(--ink) 1.1px, transparent 1.25px) 0 0 / 5px 5px;
+  --ribbon: polygon(0 5%, 100% 0, 93% 55%, 98% 45%, 90% 100%, 2% 95%);
+  --bolt: polygon(40% 0, 98% 0, 61% 39%, 98% 35%, 5% 100%, 32% 52%, 0 56%);
+}
+
+button {
+  box-sizing: border-box;
+  min-width: var(--target);
+  min-height: var(--target);
+  padding: 8px 22px;
+  border: var(--control-border);
+  border-radius: 0;
+  background: var(--white);
+  color: var(--ink);
+  box-shadow: var(--control-shadow);
+  font: inherit;
+  font-size: 15px;
+  font-weight: var(--bold);
+  cursor: pointer;
+  transform: skewX(var(--slant));
+}
+.primary { background: var(--action); color: var(--white); }
+button:enabled:hover:not([aria-busy=true]) {
+  background: var(--ink);
+  color: var(--white);
+  box-shadow: var(--accent-shadow);
+}
+button:enabled:active:not([aria-busy=true]) { box-shadow: none; }
+button:disabled {
+  background: var(--disabled);
+  color: var(--white);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+:focus-visible { outline: 3px solid var(--action); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: no-preference) {
+  button { transition: translate 110ms, box-shadow 110ms; }
+  button:enabled:hover:not([aria-busy=true]) { translate: 0 -1px; }
+  button:enabled:active:not([aria-busy=true]) { translate: 1px 1px; }
+}
+@media (forced-colors: active) {
+  button { transform: none; }
+  :focus-visible { outline: 3px solid Highlight; }
+}

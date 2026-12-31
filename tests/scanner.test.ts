@@ -157,6 +157,24 @@ describe("image translation switch", () => {
     expect(visibility).not.toHaveBeenCalled();
   });
 
+  it("ignores a second activation while busy without taking keyboard focus away", async () => {
+    const { entry, button, click, request } = await loadButton();
+    const { OverlayHost } = await import("../src/content/overlay-host.js");
+    const host = new OverlayHost();
+    for (const phase of ["detecting", "translating", "rendering"]) {
+      entry.state.phase = entry.phase = phase;
+      host.updateButton(button, entry);
+      expect(button.disabled).toBe(false);
+      expect(button.ariaDisabled).toBe("true");
+      click();
+    }
+    expect(request).not.toHaveBeenCalled();
+    entry.state.phase = entry.phase = "failed";
+    host.updateButton(button, entry);
+    click();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it("does not start scanning, register images or mount a pill or overlay with empty storage", async () => {
     const { doc, callbacks, createElement } = await loadContent({});
     expect(callbacks).toHaveLength(0);
@@ -168,10 +186,20 @@ describe("image translation switch", () => {
   it("shows the selection card while image translation is off", async () => {
     const { listener, append, doc, imageLayer } = await loadContent({ enabled: false });
     listener.mock.calls[0][0]({ type: "ML_SHOW_TEXT_TRANSLATION", text: "Hi", translation: "Hello" });
-    expect(append).toHaveBeenCalledWith(expect.objectContaining({ className: "ml-text-translation", textContent: "Hello" }));
+    const card = append.mock.calls.find(([node]) => node.className === "ml-text-translation")?.[0];
+    expect(card.append).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ textContent: "Hello" }), expect.anything());
     expect(doc.documentElement.append).toHaveBeenCalledOnce();
     expect(imageLayer.hidden).toBe(true);
     expect(doc.documentElement.dataset.mlScan).toBeUndefined();
+  });
+
+  it("ignores old source-language settings while keeping the selected target", async () => {
+    const { ImageScanner } = await import("../src/content/scanner.js");
+    const apply = vi.spyOn(ImageScanner.prototype, "setSettings");
+    const { toggle } = await loadContent({ enabled: false, sourceLang: "en", targetLang: "ja" });
+    expect(apply.mock.lastCall?.[0]).toMatchObject({ sourceLang: "auto", targetLang: "ja" });
+    toggle(false, "sourceLang");
+    expect(apply.mock.lastCall?.[0]).toMatchObject({ sourceLang: "auto", targetLang: "ja" });
   });
 
   it.each(["enabled", "imageTranslationEnabled"])("clears completed image and document coverage when %s is disabled", async key => {

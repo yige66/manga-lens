@@ -60,6 +60,15 @@ describe("validation", () => {
     expect(validateMessage({ ...translation, payload })).toBe(false);
   });
 
+  it("rejects malformed glossary data without throwing and accepts the dialog limit", () => {
+    for (const glossary of [[null], "x=y", [{ from: "x", to: "y".repeat(257) }]]) {
+      expect(validateProviderRequest({ ...request, glossary })).toBe(false);
+    }
+    const glossary = Array.from({ length: 256 }, (_, i) => ({ from: String(i), to: "值" }));
+    expect(validateProviderRequest({ ...request, glossary })).toBe(true);
+    expect(validateProviderRequest({ ...request, glossary: [...glossary, { from: "last", to: "末" }] })).toBe(false);
+  });
+
   it("normalizes missing stored OpenAI models to the shared default", () => {
     expect(DEFAULT_OPENAI_MODEL).toBe("gpt-6.2-sol");
     expect(normalizeOpenAIModel(undefined)).toBe(DEFAULT_OPENAI_MODEL);

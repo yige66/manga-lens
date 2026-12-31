@@ -42,12 +42,12 @@ it("uses popup.html for the toolbar action", () => {
   expect(manifest.action.default_popup).toBe("popup.html");
 });
 
-it("uses paper and ink tracks without vermilion on switches", () => {
+it("uses monochrome tracks on full-height switch targets", () => {
   const css = source("ui/tokens.css");
-  expect(css).toContain("--switch-off: #D9D2C4;");
+  expect(css).toContain("--switch-off: var(--muted);");
   expect(css).toContain("--switch-on: var(--ink);");
-  expect(css).toMatch(/input\[role=switch\]\s*\{[^}]*background: var\(--switch-off\)/);
-  expect(css).toMatch(/input\[role=switch\]:checked\s*\{[^}]*background: var\(--switch-on\)/);
+  expect(css).toMatch(/input\[role=switch\]\s*\{[^}]*height: var\(--target\)/);
+  expect(css).toMatch(/input\[role=switch\]:checked\s*\{[^}]*var\(--switch-on\)/);
   expect(css).not.toMatch(/input\[role=switch\][^{]*\{[^}]*(?:vermilion|#B23A2E)/i);
 });
 
@@ -57,15 +57,36 @@ it("stacks options fields and evenly shares footer space at 720px", () => {
   expect(mobile).toMatch(/footer button\s*\{[^}]*flex: 1;/);
 });
 
-it("darkens the primary button to black on hover", () => {
-  expect(source("ui/tokens.css")).toMatch(/\.primary:hover\s*\{[^}]*background: #000;/);
+it("shares enabled hover, pressed, disabled and keyboard states between both documents", () => {
+  for (const name of ["options", "popup"]) expect(source(`${name}/${name}.html`)).toContain('href="tokens.css"');
+  expect(source("ui/tokens.css")).toContain('@import "./controls.css"');
+  const css = source("ui/controls.css");
+  expect(css).toMatch(/button:enabled:hover[^{]*\{[^}]*background: var\(--ink\)/);
+  expect(css).toMatch(/button:enabled:active[^{]*\{[^}]*box-shadow: none/);
+  expect(css).toContain("button:disabled");
+  expect(css).toContain(":focus-visible");
+  expect(css).toContain("forced-colors: active");
 });
 
-it("defines the five ink-line palette tokens", () => {
+it("styles the glossary dialog, language list and form feedback with the same tokens", () => {
   const css = source("ui/tokens.css");
-  for (const [name, color] of Object.entries({ paper: "#F7F3EA", ink: "#121212", secondary: "#4A4A4A", vermilion: "#B23A2E", stroke: "#121212" })) {
-    expect(css).toContain(`--${name}: ${color};`);
+  for (const selector of ["#termDialog", "#languageList", "#termError", "[role=option]"]) {
+    expect(css).toContain(selector);
   }
+  expect(css).toContain("var(--frame)");
+  expect(css).toContain("var(--panel-shadow)");
+  expect(css).not.toMatch(/#F7F3EA|#B23A2E|#D9D2C4|#135537/i);
+});
+
+it("uses one bundled UI font in both extension pages and the shadow controls", () => {
+  const face = '"Manga Lens Noto Sans SC"';
+  expect(source("ui/controls.css")).toContain("--ui-font: " + face);
+  for (const path of ["ui/tokens.css", "content/content.css"]) {
+    expect(source(path)).toContain("font-family: " + face);
+    expect(source(path)).toContain("noto-sans-sc-chinese-simplified-400.woff2");
+  }
+  expect(source("ui/tokens.css")).toMatch(/body\s*\{[^}]*var\(--ui-font\)/);
+  expect(source("content/overlay.css")).toMatch(/\.ml-text-translation[^{}]*\{[^}]*var\(--ui-font\)/);
 });
 
 it("renders the options brand mark and save action with labelled controls", () => {

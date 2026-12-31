@@ -8,7 +8,7 @@ import { ImageScanner } from "./scanner.js";
 import { installTextCard } from "./text-card.js";
 import { OverlayHost } from "./overlay-host.js";
 import { DEFAULT_SETTINGS, type BackfillRequestStatus, type MangaLensDebug, type MetricsReport, type MLResponse, type PageState, type ProviderRequest, type TextBlock, type ProviderResult, type ScannerSettings } from "../shared/contracts.js";
-import { filterUnknownProviderIds, normalizeEnabled, validateProviderResult } from "../shared/validation.js";
+import { filterUnknownProviderIds, normalizeEnabled, normalizeTargetLang, validateProviderResult } from "../shared/validation.js";
 import { buildContactSheet, buildSingleBlockCrop, buildSkippedCrop } from "../providers/sheet.js";
 import { SingleBlockRetries } from "../providers/single-retry.js";
 import { PAGE_VISION_TIMEOUT_MS, runPageVision, mergePageVisionEntries } from "../providers/page-vision.js";
@@ -53,7 +53,9 @@ void bootstrap();
 async function bootstrap(): Promise<void> {
   if (typeof chrome !== "undefined" && chrome.storage?.local) {
     const stored = await chrome.storage.local.get(null);
-    Object.assign(settings, stored);
+    // Old profiles can contain a source choice. Detection is always automatic.
+    Object.assign(settings, stored, { sourceLang: DEFAULT_SETTINGS.sourceLang });
+    settings.targetLang = normalizeTargetLang(stored.targetLang);
     settings.enabled = normalizeEnabled(stored.enabled);
     if (stored.providerConfig && typeof stored.providerConfig === "object") settings.providerConfig = stored.providerConfig as ScannerSettings["providerConfig"];
     if (Array.isArray(stored.glossary)) settings.glossary = stored.glossary as ScannerSettings["glossary"];
@@ -82,8 +84,9 @@ function handleSettingsChange(changes: { [key: string]: chrome.storage.StorageCh
   if (areaName !== "local") return;
   let changed = false;
   for (const [key, change] of Object.entries(changes)) {
-    if (!(key in settings)) continue;
+    if (key === "sourceLang" || !(key in settings)) continue;
     if (key === "enabled") settings.enabled = normalizeEnabled(change.newValue);
+    else if (key === "targetLang") settings.targetLang = normalizeTargetLang(change.newValue);
     else if (key === "providerConfig" && change.newValue && typeof change.newValue === "object") settings.providerConfig = change.newValue as ScannerSettings["providerConfig"];
     else if (key === "glossary" && Array.isArray(change.newValue)) settings.glossary = change.newValue as ScannerSettings["glossary"];
     else (settings as unknown as Record<string, unknown>)[key] = change.newValue;

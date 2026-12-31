@@ -1,9 +1,11 @@
 import { DEFAULT_SETTINGS, normalizeOpenAIModel, type ProviderConfig, type ProviderKind } from "../shared/contracts.js";
 import { DEFAULT_HTTP_BATCH_TIMEOUT_MS, providerTranslationBudgetMs } from "../shared/provider-timeouts.js";
 import { inspectGlossary, serializeGlossary } from "./glossary.js";
+import { installLanguagePicker } from "./language-picker.js";
+import { installTermDialog } from "./term-dialog.js";
 import { applyBrand } from "../ui/brand.js";
 import { rememberFocus } from "../ui/focus.js";
-import { normalizeEnabled } from "../shared/validation.js";
+import { normalizeEnabled, normalizeTargetLang } from "../shared/validation.js";
 import { showStatus } from "../ui/status.js";
 
 const provider = document.querySelector<HTMLSelectElement>("#provider");
@@ -15,11 +17,17 @@ const batchTimeoutMs = document.querySelector<HTMLInputElement>("#batchTimeoutMs
 const translateBudgetRow = document.querySelector<HTMLElement>("#translateBudgetRow");
 const translateBudgetMs = document.querySelector<HTMLInputElement>("#translateBudgetMs");
 const openaiApiKey = document.querySelector<HTMLInputElement>("#openaiApiKey");
-const targetLang = document.querySelector<HTMLInputElement>("#targetLang");
+const targetLang = document.querySelector<HTMLInputElement>("#targetLang")!;
+const languagePicker = installLanguagePicker(targetLang, markUnsaved);
 const glossary = document.querySelector<HTMLTextAreaElement>("#glossary")!;
 const termCount = document.querySelector<HTMLElement>("#termCount")!;
 const termHint = document.querySelector<HTMLElement>("#termHint")!;
 const locateTerm = document.querySelector<HTMLButtonElement>("#locateTerm")!;
+const termDialog = installTermDialog(glossary, () => {
+  updateTerms();
+  message(connection, "");
+  showStatus("已添加 1 组，保存后生效", "success");
+});
 const debug = document.querySelector<HTMLInputElement>("#debug");
 const autoTranslate = document.querySelector<HTMLInputElement>("#autoTranslate");
 const pageVisionFallback = document.querySelector<HTMLInputElement>("#pageVisionFallback")!;
@@ -44,10 +52,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
     autoTranslate!.checked = changes.autoTranslate.newValue ?? DEFAULT_SETTINGS.autoTranslate;
   }
 });
-document.addEventListener("input", () => {
+document.addEventListener("input", event => {
+  if (!termDialog.open && event.target !== targetLang) markUnsaved();
+});
+function markUnsaved(): void {
   showStatus("尚未保存");
   message(connection, "");
-});
+}
 glossary.addEventListener("input", updateTerms);
 locateTerm.addEventListener("click", () => {
   const { firstIssue } = inspectGlossary(glossary.value);
@@ -60,7 +71,7 @@ document.addEventListener("keydown", event => {
   if (event.defaultPrevented || event.isComposing || event.shiftKey || event.altKey ||
     !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "s") return;
   event.preventDefault();
-  if (!event.repeat && !saveButton.disabled) saveButton.click();
+  if (!termDialog.open && !event.repeat && !saveButton.disabled) saveButton.click();
 });
 restore.addEventListener("click", () => {
   populate(DEFAULT_SETTINGS);
@@ -125,7 +136,7 @@ function populate(stored: Partial<typeof DEFAULT_SETTINGS>): void {
     ? storedProvider.batchTimeoutMs
     : DEFAULT_HTTP_BATCH_TIMEOUT_MS);
   translateBudgetMs!.value = String(providerTranslationBudgetMs({ kind: "openai", translateBudgetMs: storedProvider?.kind === "openai" ? storedProvider.translateBudgetMs : undefined }));
-  targetLang!.value = stored.targetLang ?? DEFAULT_SETTINGS.targetLang;
+  languagePicker.setValue(normalizeTargetLang(stored.targetLang));
   const storedGlossary = Array.isArray(stored.glossary) ? stored.glossary.filter((entry): entry is { from: string; to: string } => Boolean(entry) && typeof entry.from === "string" && typeof entry.to === "string") : DEFAULT_SETTINGS.glossary;
   glossary.value = serializeGlossary(storedGlossary);
   updateTerms();
@@ -162,7 +173,8 @@ async function save(): Promise<number> {
     openaiModel: normalizeOpenAIModel(openaiModel?.value),
     // An untouched blank field preserves the stored key unless defaults were requested.
     ...(resetKey || openaiApiKey!.value ? { openaiApiKey: openaiApiKey!.value } : {}),
-    targetLang: targetLang?.value.trim() || DEFAULT_SETTINGS.targetLang,
+    targetLang: languagePicker.value,
+    sourceLang: DEFAULT_SETTINGS.sourceLang,
     glossary: entries,
     debug: debug?.checked === true,
     pageVisionFallback: pageVisionFallback.checked,

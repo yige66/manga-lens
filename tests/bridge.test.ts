@@ -52,10 +52,25 @@ describe("local bridge", () => {
     expect(response.body.warning).toContain("invalid-provider-id:99");
   });
 
+  it("passes the chosen language and the options glossary to the local model for images and selections", async () => {
+    const result = await post({ ...makeRequest("bridge"), targetLang: "ja" });
+    expect(result.body.entries[0].translatedText).toBe("こんにちは");
+    const text = await fetch(`${baseUrl}/translate-text`, {
+      method: "POST", body: JSON.stringify({ text: "Hello", sourceLang: "auto", targetLang: "ja" })
+    });
+    expect(await text.json()).toEqual({ translation: "こんにちは" });
+    expect((await post({ ...makeRequest("bridge"), targetLang: "x".repeat(65) })).status).toBe(400);
+  });
+
   it("rejects invalid request shapes before invoking the model", async () => {
     const response = await post({ ...makeRequest("bridge"), blocks: [{ ...makeRequest("bridge").blocks[0], rect: { x: 20, y: 20, w: 20, h: 20 } }] });
     expect(response.status).toBe(400);
     expect(response.body.error.code).toBe("SCHEMA_INVALID");
+    for (const glossary of [[null], [{ from: "name", to: "x".repeat(257) }], "x=y"]) {
+      const invalid = await post({ ...makeRequest("bridge"), glossary });
+      expect(invalid.status).toBe(400);
+      expect(invalid.body.error.code).toBe("SCHEMA_INVALID");
+    }
   });
 
   it("classifies a model-omitted block as uncovered for retry", async () => {

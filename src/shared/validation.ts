@@ -6,6 +6,13 @@ export function normalizeEnabled(value: unknown): boolean {
   return typeof value === "boolean" ? value : DEFAULT_SETTINGS.enabled;
 }
 
+/** Legacy language names and unknown codes are user data. Keep their spelling and spacing. */
+export function normalizeTargetLang(value: unknown): string {
+  return typeof value === "string" && value.trim() ? value : DEFAULT_SETTINGS.targetLang;
+}
+
+export const MAX_GLOSSARY_ENTRIES = 256;
+export const MAX_TERM_LENGTH = 256;
 export const MAX_IMAGE_EDGE = 4096;
 export const MAX_IMAGE_PIXELS = 16_000_000;
 export const MAX_TEXT_UNITS = 12_000;
@@ -65,7 +72,10 @@ export function validateProviderRequest(value: unknown): value is ProviderReques
   const textLength = request.blocks.reduce((sum, block) => sum + block.sourceText.length, 0);
   if (textLength > MAX_TEXT_UNITS * 4) return false;
   if (!request.styleHints || typeof request.styleHints.preserveLineCount !== "boolean" || !Array.isArray(request.styleHints.allowedOrientations) || !request.styleHints.allowedOrientations.every((value) => value === "h" || value === "v") || !Number.isFinite(request.styleHints.maxFontSize) || !Number.isFinite(request.styleHints.minFontSize)) return false;
-  return !request.glossary || request.glossary.length <= 256 && request.glossary.every((item) => typeof item.from === "string" && typeof item.to === "string" && item.from.length <= 256 && item.to.length <= 256);
+  return request.glossary === undefined || Array.isArray(request.glossary) &&
+    request.glossary.length <= MAX_GLOSSARY_ENTRIES && request.glossary.every(item =>
+      item && typeof item.from === "string" && typeof item.to === "string" &&
+      item.from.length <= MAX_TERM_LENGTH && item.to.length <= MAX_TERM_LENGTH);
 }
 
 export function validateProviderResult(value: unknown, request: ProviderRequest): value is ProviderResult {
