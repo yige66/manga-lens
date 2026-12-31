@@ -200,6 +200,8 @@ export interface ProviderRequest {
   image: { dataUrl: string; width: number; height: number; sha256?: string };
   blocks: TextBlock[];
   glossary?: GlossaryEntry[];
+  /** Bounded same-page transcript for resolving ambiguous words in a crop. */
+  pageContext?: string;
   styleHints: { preserveLineCount: boolean; allowedOrientations: Array<"h" | "v">; maxFontSize: number; minFontSize: number };
   attempt: number;
   /** Skip reading a cached result while still allowing a successful response to be stored. */
@@ -350,9 +352,10 @@ export interface DetectImagePayload { width: number; height: number; data: Array
 
 export type ErrorCode = "INVALID_MESSAGE" | "IMAGE_TOO_LARGE" | "UNSUPPORTED_VERSION" | "NOT_FOUND" | "STALE" | "IMAGE_UNREADABLE" | "DETECT_TIMEOUT" | "DETECT_UNAVAILABLE" | "DETECT_WORKER_UNAVAILABLE" | "DETECT_WORKER_ERROR" | "PROVIDER_TIMEOUT" | "PROVIDER_REJECTED" | "SCHEMA_INVALID" | "RENDER_FAILED";
 type PageVisionPayload =
-  | { kind: "page-vision"; prompt: string; image_url: { url: string } }
+  | { kind: "page-vision"; provider?: ProviderKind; prompt: string; image_url: { url: string } }
   | { kind?: never; dataUrl: string }; // Content scripts loaded before the update.
 export type MLMessage =
+  | { type: "ML_RECOGNIZE"; version: "1"; requestId: string; payload: { dataUrl: string } }
   | { type: "ML_PAGE_VISION"; version: "1"; requestId: string; payload: PageVisionPayload }
   | { type: "ML_GET_SETTINGS"; version: "1"; requestId: string }
   | { type: "ML_LOAD_IMAGE"; version: "1"; requestId: string; payload: LoadImagePayload }

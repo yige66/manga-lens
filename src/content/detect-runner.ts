@@ -29,21 +29,27 @@ export async function detectBlocksWithFallback(imageData: ImageDataLike, options
   const detectInBlob = dependencies.detectInBlobWorker ?? detectBlocksInBlobWorker;
   let backgroundError: unknown;
 
-  try {
-    const response = await withRequestTimeout(sendMessage(buildDetectMessage(imageData, options)), timeoutMs);
-    return parseDetectResponse(response, timeoutMs);
-  } catch (error) {
-    if (isDetectTimeout(error)) throw error;
-    backgroundError = error;
+  // The packaged MV3 extension uses JSON messages, which lose ArrayBuffer
+  // contents. Keep pixels in the reader's dedicated worker on this route.
+  const local = !dependencies.sendMessage && typeof chrome !== "undefined" &&
+    chrome.runtime?.getManifest?.().manifest_version === 3;
+  if (!local) {
+    try {
+      const response = await withRequestTimeout(sendMessage(buildDetectMessage(imageData, options)), timeoutMs);
+      return parseDetectResponse(response, timeoutMs);
+    } catch (error) {
+      if (isDetectTimeout(error)) throw error;
+      backgroundError = error;
+    }
   }
 
   try {
     const result = await detectInBlob(imageData, options);
-    warn(dependencies, "DETECT_WORKER_FALLBACK", { route: "blob-worker", reason: safeError(backgroundError) });
+    if (!local) warn(dependencies, "DETECT_WORKER_FALLBACK", { route: "blob-worker", reason: safeError(backgroundError) });
     return result;
   } catch (error) {
     if (isDetectTimeout(error)) throw error;
-    warn(dependencies, "DETECT_WORKER_FALLBACK", { route: "unavailable", reason: safeError(backgroundError), blob: safeError(error) });
+    warn(dependencies, "DETECT_WORKER_FALLBACK", { route: "unavailable", reason: safeError(backgroundError ?? error), blob: safeError(error) });
     throw new DetectUnavailableError(`detection worker unavailable (${safeError(error)})`);
   }
 }

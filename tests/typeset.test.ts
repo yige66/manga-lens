@@ -1,9 +1,41 @@
 import { describe, expect, it } from "vitest";
-import { fitText, readableFontRange, validateGlyphLayout } from "../src/render/typeset.js";
+import { fitText, fitVisionText, readableFontRange, validateGlyphLayout } from "../src/render/typeset.js";
 
 const measure = (text: string, fontSize: number) => ({ width: [...text].length * fontSize, height: fontSize, ascent: fontSize * 0.8 });
 
 describe("typesetting", () => {
+  it("keeps a dash attached to a phrase between two names in a narrow column", () => {
+    const text = "直指二海堂——居飞车的求道者！！";
+    const result = fitVisionText(text, { x: 0, y: 0, w: 73, h: 155 }, measure, 850, ["二海堂", "居飞车"]);
+    expect(result.lines.join("")).toBe(text);
+    expect(result.lines.some(line => /^—+$/.test(line))).toBe(false);
+    expect(result.lines.some(line => line.includes("——"))).toBe(true);
+    expect(result.lines.some(line => line.includes("居飞车"))).toBe(true);
+    expect(result.fontSize).toBeGreaterThanOrEqual(14);
+  });
+
+  it("uses spare height for repeated emphasis rather than shrinking a tall caption around its last quote", () => {
+    const text = "紧接着……他又使出了惊人的“试探”！！";
+    const result = fitVisionText(text, { x: 0, y: 0, w: 66, h: 181 }, measure, 850);
+    expect(result.overflow).toBe(false);
+    expect(result.fontSize).toBeGreaterThanOrEqual(15);
+    expect(result.lines.join("")).toBe(text);
+    expect(result.lines.slice(-2)).toEqual(["“试探”", "！！"]);
+    const speech = "矛头直指一心钻研居飞车的二海堂！！";
+    const dialogue = fitVisionText(speech, { x: 0, y: 0, w: 71, h: 162 }, measure, 850, ["居飞车", "二海堂"]);
+    expect(dialogue.lines.some(line => line.includes("居飞车"))).toBe(true);
+    expect(dialogue.lines.at(-1)).not.toBe("！！");
+  });
+
+  it("reflows a short quoted word with its closing punctuation in a narrow caption", () => {
+    const text = "紧接着……他又使出了惊人的“试探”！！";
+    const measureInk = (line: string, size: number) => ({ ...measure(line, size), endSpace: line.endsWith("！") ? size * 0.55 : 0 });
+    const result = fitText(text, { x: 0, y: 0, w: 65, h: 181 }, measureInk, { maxFontSize: 20, minFontSize: 8 });
+    expect(result.overflow).toBe(false);
+    expect(result.lines.join("")).toBe(text);
+    expect(result.lines.at(-1)).toContain("“试探”！！");
+  });
+
   it("uses the largest readable size for a sign-sized box", () => {
     const box = { x: 0, y: 0, w: 75, h: 110 };
     const range = readableFontRange(box, "\u84ec\u83b1\u5bb6\u5b85\u90b8\u3002\u5979\u7684\u623f\u95f4", "THE HOURAI FAMILY MANOR. SHE'S ROOM");
@@ -44,6 +76,12 @@ describe("typesetting", () => {
 
     expect(result.lines).toEqual(["第13", "块测试", "译文"]);
     expect(result.overflow).toBe(false);
+  });
+
+  it("preserves a confirmed four-character sound effect as one upright column", () => {
+    const result = fitText("呼呼——", { x: 0, y: 0, w: 32, h: 85 }, measure, { orientation: "v", keepVertical: true });
+    expect(result.overflow).toBe(false);
+    expect(result.glyphs.map(g => g.x)).toEqual([16, 16, 16, 16]);
   });
 
   it("applies the readable range to vertical text too", () => {

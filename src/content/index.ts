@@ -1,5 +1,6 @@
 ﻿import { readImage } from "./image-pixels.js";
 import { detectBlocksWithFallback } from "./detect-runner.js";
+import { recognizeImage } from "./preflight.js";
 import { BatchTimeoutError, PhaseTimeoutError, phaseErrorMessage, phaseTimeoutMs, withBatchTimeout, withEntryFailureBoundary, withTranslationBudgetSignal } from "./phase.js";
 import { enterPhase, startPhaseWatchdog, updatePhaseWatchdogRequest, withPhaseWatchdog } from "./phase-watchdog.js";
 import { getImageGeometry } from "./geometry.js";
@@ -11,11 +12,12 @@ import { DEFAULT_SETTINGS, type BackfillRequestStatus, type MangaLensDebug, type
 import { filterUnknownProviderIds, normalizeEnabled, normalizeTargetLang, validateProviderResult } from "../shared/validation.js";
 import { buildContactSheet, buildSingleBlockCrop, buildSkippedCrop } from "../providers/sheet.js";
 import { SingleBlockRetries } from "../providers/single-retry.js";
-import { PAGE_VISION_TIMEOUT_MS, runPageVision, mergePageVisionEntries } from "../providers/page-vision.js";
+import { runPageVision } from "../providers/page-vision.js";
+import { pairRegions } from "../providers/region-pairs.js";
+import { reviewPageLanguage } from "../providers/page-language.js";
 import { BackfillPolicy, EmptyRetryPolicy, classifyBackfillResult, mergeBatchResult, mergeRetryResult, orderCoveragePlans, planCoverage, requestForBatch, requestForCoverage, runCoveragePool, selectBackfillDetails, splitCoveragePlan, splitProviderBatches, summarizeCoverage, type BatchCoverage, type CoveragePlan } from "../providers/coverage.js";
 import { ART_WARNING, assessTextLikelihood, filterBackfillByLikelihood, isCreditLine, selectEmptyRetryBlocks } from "../render/quality.js";
 import { filterDetectedBlocks } from "./detection-stages.js";
-import { mergeTranslationEntries } from "../render/dedupe.js";
 import { providerBatchTimeoutMs, providerTranslationBudgetMs } from "../shared/provider-timeouts.js";
 import { AutoTranslateQueue } from "./auto-translate-queue.js";
 
@@ -36,15 +38,55 @@ const autoQueue = new AutoTranslateQueue({
   onChanged: () => publishDebugSnapshot()
 });
 const dismissCard = installTextCard(host, () => settings.contextMenuEnabled);
+let scanning = false;
+const tracked = new Map<string, ImageEntry>();
 const scanner = new ImageScanner({ settings, onChanged: (entries) => {
   renderEntries(entries);
-  if (settings.enabled && settings.imageTranslationEnabled && settings.autoTranslate) {
-    for (const entry of entries) if (entry.state.phase === "idle") void autoQueue.enqueue(entry);
-  } else {
-    autoQueue.clear();
-  }
+  if (!settings.enabled || !settings.imageTranslationEnabled || !settings.autoTranslate) autoQueue.clear();
+  void preflight();
   publishDebugSnapshot();
 } });
+
+/** Process visible pages first, one raster at a time. A scanner refresh,
+ * a recycled image, or a disabled setting invalidates an in-flight result. */
+async function preflight(): Promise<void> {
+  if (scanning) return;
+  scanning = true;
+  try {
+    while (settings.enabled && settings.imageTranslationEnabled && (settings.buttonEnabled || settings.autoTranslate)) {
+      const viewport = window.innerHeight || 900;
+      const entry = scanner.getEntries().find(item => {
+        if (item.recognized || !item.element.complete || item.element.hidden ||
+            (item.retryRecognitionAt ?? 0) > Date.now()) return false;
+        const r = item.element.getBoundingClientRect();
+        return r.width >= 80 && r.height >= 40 && r.bottom >= -viewport && r.top <= 2 * viewport;
+      });
+      if (!entry) break;
+      const generation = entry.generation;
+      const regions = await recognizeImage(entry).catch(error => {
+        if (error instanceof Error && error.message === "IMAGE_BLANK") return [];
+        return undefined;
+      });
+      if (scanner.entries.get(entry.element) !== entry || !isGenerationCurrent(entry, generation)) continue;
+      if (imageUrl(entry.element) !== entry.sourceIdentity.url) { scanner.scheduleScan(); break; }
+      if (!regions) {
+        // A temporary decoder or worker failure is not a confirmed blank.
+        const failures = entry.recognitionFailures = (entry.recognitionFailures ?? 0) + 1;
+        const delay = failures <= 2 ? failures * 1500 : Infinity;
+        entry.retryRecognitionAt = Date.now() + delay;
+        entry.state.warning = "recognition-unavailable";
+        if (settings.debug) entry.element.dataset.mlRecognized = "error";
+        if (Number.isFinite(delay)) window.setTimeout(() => scanner.scheduleScan(), delay);
+        continue;
+      }
+      entry.recognized = regions;
+      entry.state.warning = undefined;
+      if (settings.debug) entry.element.dataset.mlRecognized = String(regions.length);
+      renderEntries(scanner.getEntries());
+      if (regions.length && settings.autoTranslate) void autoQueue.enqueue(entry);
+    }
+  } finally { scanning = false; }
+}
 const stopPhaseWatchdog = startPhaseWatchdog(() => scanner.getEntries(), cancelTranslationRequest, publishEntryState, undefined, () => publishDebugSnapshot());
 window.addEventListener("pagehide", () => stopPhaseWatchdog(), { once: true });
 
@@ -74,7 +116,11 @@ function applySettings(): void {
   // setSettings drops the old entries before notifying us of the new scan.
   for (const image of scanner.entries.keys()) {
     if (image.dataset.mlCoverage) clearCoverage(image);
+    delete image.dataset.mlRecognized;
   }
+  if (document.documentElement.dataset.mlCoverage) document.documentElement.removeAttribute("data-ml-coverage");
+  lastCoverageImage = undefined;
+  delete document.documentElement.dataset.mlVision;
   scanner.setSettings(settings);
   if (settings.enabled) scanner.start();
   installDebugBridge();
@@ -99,17 +145,25 @@ function handleSettingsChange(changes: { [key: string]: chrome.storage.StorageCh
 }
 
 function renderEntries(entries: ImageEntry[]): void {
-  const active = new Set(entries.map((entry) => entry.state.pageId));
+  const active = new Set(entries.filter(entry => entry.recognized?.length).map(entry => entry.state.pageId));
+  for (const [id, old] of tracked) if (!active.has(id)) {
+    if (old.element.dataset.mlCoverage) clearCoverage(old.element);
+    host.clearPage(id);
+    tracked.delete(id);
+  }
   for (const entry of entries) {
+    if (active.has(entry.state.pageId)) tracked.set(entry.state.pageId, entry);
     if ((entry.phase === "stale" || entry.phase === "idle") && entry.element.dataset.mlCoverage) {
       clearCoverage(entry.element);
     }
   }
-  for (const [pageId, button] of buttons) if (!active.has(pageId)) { button.remove(); buttons.delete(pageId); host.clearPage(pageId); }
+  for (const [pageId, button] of buttons) if (!active.has(pageId)) { button.remove(); buttons.delete(pageId); }
   if (!settings.enabled || !settings.buttonEnabled) return;
   entries.forEach((entry) => {
+    if (!active.has(entry.state.pageId)) return;
     if (buttons.has(entry.state.pageId)) { refreshButton(entry); return; }
     const button = host.button(entry, () => {
+      if (scanner.entries.get(entry.element) !== entry || imageUrl(entry.element) !== entry.sourceIdentity.url) return;
       if (entry.state.phase === "ready") toggleEntry(entry.state.pageId);
       else void autoQueue.request(entry).catch(() => undefined);
     });
@@ -134,7 +188,10 @@ function publishCoverage(entry: ImageEntry, detected: TextBlock[], failure?: str
   entry.renderedTranslations = report.translated;
   state.skippedReasons = report.skippedReasons;
   state.skippedRegions = report.skippedReasons.map(item => item.blockId);
-  const serialized = JSON.stringify({ pageId: state.pageId, ...report });
+  const required = state.blocks.filter(block => block.sourceText.trim() && !isCreditLine(block));
+  const paired = planCoverage(required, failure ? [] : state.entries, []);
+  const serialized = JSON.stringify({ pageId: state.pageId, ...report, recognized: required.length,
+    paired: paired.coveredBlocks.length, missing: paired.uncoveredBlocks, unresolved: state.uncoveredBlocks });
   entry.element.dataset.mlCoverage = serialized;
   document.documentElement.dataset.mlCoverage = serialized;
   lastCoverageImage = entry.element;
@@ -200,7 +257,9 @@ function cancelTranslationRequest(requestId: string): void {
 }
 
 async function translateEntry(initialEntry: ImageEntry): Promise<string> {
-  if (!settings.enabled) return initialEntry.state.pageId;
+  if (!settings.enabled || !settings.imageTranslationEnabled || !initialEntry.recognized?.length ||
+      scanner.entries.get(initialEntry.element) !== initialEntry || imageUrl(initialEntry.element) !== initialEntry.sourceIdentity.url)
+    return initialEntry.state.pageId;
   let entry = initialEntry;
   let generation = entry.generation;
   let attempt: { detected: TextBlock[]; regions: TextBlock[] } | undefined;
@@ -211,6 +270,8 @@ async function translateEntry(initialEntry: ImageEntry): Promise<string> {
   try {
     return await withEntryFailureBoundary(() => entry, async () => {
       entry = rebindDisconnectedEntry(entry);
+      if (!entry.recognized?.length || scanner.entries.get(entry.element) !== entry) return entry.state.pageId;
+      if (entry.state.phase === "failed") resetEntryForRetry(entry, "Retry");
       if (entry.state.phase === "ready") {
         if (!entry.state.showingTranslation) {
           entry.state.showingTranslation = true;
@@ -226,13 +287,7 @@ async function translateEntry(initialEntry: ImageEntry): Promise<string> {
       entry.state.translationStartedAt = translationStartedAt;
       entry.state.translationDeadline ??= translationStartedAt + translationBudgetMs;
 
-      generation = entry.generation;
-      enterPhase(entry, "detecting", phaseTimeoutMs("detecting"));
-      refreshButton(entry);
-      publishDebugSnapshot();
-
       const started = performance.now();
-      entry = rebindDisconnectedEntry(entry);
       generation = entry.generation;
       const detectingTimeoutMs = phaseTimeoutMs("detecting");
       enterPhase(entry, "detecting", detectingTimeoutMs);
@@ -247,8 +302,8 @@ async function translateEntry(initialEntry: ImageEntry): Promise<string> {
       }, detectingTimeoutMs);
       const { loaded, result } = detecting;
       assertCurrentEntry(entry, generation);
-      const { art, providerBlocks, detectorSkipped, creditRects } = filterDetectedBlocks(loaded, result.blocks, result);
-      const { blocks } = art;
+      const { art, providerBlocks: candidates, detectorSkipped, creditRects } = filterDetectedBlocks(loaded, result.blocks, result);
+      const blocks: TextBlock[] = [];
       assertCurrentEntry(entry, generation);
       entry.state.blocks = blocks;
       attempt = { detected: result.blocks, regions: blocks };
@@ -263,55 +318,27 @@ async function translateEntry(initialEntry: ImageEntry): Promise<string> {
       const translationDeadline = entry.state.translationDeadline ?? (translationStartedAt + translationBudgetMs);
       enterPhase(entry, "translating", translationBudgetMs, translationStartedAt);
       refreshButton(entry);
-      let visionPending = true;
-      let visionResult: Awaited<ReturnType<typeof runPageVision>> | undefined;
-      let filled = new Set<number>();
-      const renderEntries: ProviderResult["entries"] = [];
-      entry.state.entries = renderEntries;
-      // Keep crop snapshots separate so late batches cannot erase a completed vision fill.
-      const updateCrops = (crops: ProviderResult["entries"]) => {
-        renderEntries.splice(0, renderEntries.length, ...crops);
-        if (visionResult?.entries.length && isGenerationCurrent(entry, generation)) {
-          entry.state.entries = renderEntries;
-          filled = mergePageVisionEntries(entry.state, visionResult.entries, visionResult.splitBlockIds);
-        }
-      };
-      const vision = runPageVision(loaded.imageData, blocks, settings, {
-        deadline: translationDeadline - WATCHDOG_GRACE_MS,
-        reservedId: Math.max(-1, ...result.blocks.map(block => block.id))
-      }).then(result => {
-        visionPending = false;
-        if (isGenerationCurrent(entry, generation)) {
-          entry.state.pageVision = result.stats;
-          visionResult = result;
-          if (result.entries.length) filled = mergePageVisionEntries(entry.state, result.entries, result.splitBlockIds);
-        }
-        return result;
-      });
-      if (!blocks.length) {
-        await vision;
-        assertCurrentEntry(entry, generation);
-      }
-      if (!blocks.length && !entry.state.pageVision?.added) {
-        entry.state.phase = "ready";
-        entry.phase = "ready";
-        entry.state.showingTranslation = true;
-        entry.state.warning ??= "No text blocks detected";
-        entry.state.entries = [];
-        entry.state.skippedRegions = detectorSkipped.map((item) => item.blockId);
-        entry.state.skippedReasons = detectorSkipped;
-        entry.state.uncoveredBlocks = [];
-        entry.state.renderMs = 0;
-        entry.state.updatedAt = Date.now();
-        host.clearPage(entry.state.pageId);
-        host.drawDebug(entry.element, getImageGeometry(entry.element), blocks);
-        publishCoverage(entry, result.blocks);
-        refreshButton(entry);
-        publishDebugSnapshot();
-        return entry.state.pageId;
-      }
-
+      const providerStarted = performance.now();
+      const reservedId = Math.max(-1, ...result.blocks.map(block => block.id));
+      const pageRequest = entry.pageRequest = new AbortController();
+      const vision = await runPageVision(loaded.imageData, [], entry.settings, {
+        deadline: translationDeadline - WATCHDOG_GRACE_MS, reservedId, signal: pageRequest.signal
+      }).finally(() => { if (entry.pageRequest === pageRequest) delete entry.pageRequest; });
       assertCurrentEntry(entry, generation);
+      entry.state.pageVision = vision.stats;
+      blocks.push(...pairRegions(loaded.imageData, entry.recognized ?? [], vision.blocks, candidates,
+        Math.max(reservedId, ...vision.blocks.map(block => block.id)) + 1));
+      const byId = new Map(blocks.map(block => [block.id, block]));
+      const pageEntries = vision.entries.filter(item => byId.has(item.blockId)).map(item => ({
+        ...item, textRect: byId.get(item.blockId)!.rect
+      }));
+      const missing = new Set(planCoverage(blocks, pageEntries, []).uncoveredBlocks);
+      const providerBlocks = blocks.filter(block => missing.has(block.id));
+      const updateCrops = (crops: ProviderResult["entries"]) => {
+        entry.state.entries = [...pageEntries, ...crops].map((item, id) => ({ ...item, id }));
+      };
+      updateCrops([]);
+      if (!blocks.length) throw new Error("No translatable regions");
       const batchTimeoutMs = providerBatchTimeoutMs(settings.providerConfig, translationBudgetMs);
       const initialBatches = orderCoveragePlans(splitProviderBatches(providerBlocks));
       const batchConcurrency = Math.max(1, Math.floor(settings.providerConfig.batchConcurrency ?? (settings.providerConfig.kind === "openai" ? 3 : 1)));
@@ -323,13 +350,14 @@ async function translateEntry(initialEntry: ImageEntry): Promise<string> {
         provider: settings.provider,
         sourceLang: settings.sourceLang,
         targetLang: settings.targetLang,
-        sourceIdentity: entry.state.sourceIdentity,
+        sourceIdentity: entry.state.sourceIdentity.length <= 256 ? entry.state.sourceIdentity : entry.sourceIdentity.contentHash,
         generation,
         detectorVersion: settings.detectorVersion,
         styleVersion: settings.styleVersion,
-        image: { dataUrl: blocks.length ? buildContactSheet(loaded.imageData, blocks).dataUrl : "", width: loaded.imageData.width, height: loaded.imageData.height },
+        image: { dataUrl: "", width: loaded.imageData.width, height: loaded.imageData.height },
         blocks,
         glossary: settings.glossary,
+        pageContext: blocks.map(b => b.sourceText.trim()).filter(Boolean).join("\n").slice(0, 4096),
         styleHints: { preserveLineCount: true, allowedOrientations: ["h", "v"], maxFontSize: 26, minFontSize: 6 },
         attempt: 0
       };
@@ -376,7 +404,6 @@ async function translateEntry(initialEntry: ImageEntry): Promise<string> {
           signal.removeEventListener("abort", cancel);
         }
       };
-      const providerStarted = performance.now();
       const providerResult = await withPhaseWatchdog(entry, "translating", async (signal) => {
         const translateWithSchemaRetry = async (next: ProviderRequest, signal: AbortSignal): Promise<ProviderResult> => {
           try {
@@ -491,7 +518,11 @@ async function translateEntry(initialEntry: ImageEntry): Promise<string> {
           batchConcurrency,
           () => !budgetExhausted && remainingTranslationBudget() > 0,
           async (batch) => {
-            const batchRequest = requestForBatch(request, batch, buildContactSheet(loaded.imageData, batch.retryBlocks).dataUrl);
+            const single = batch.retryBlocks.length === 1;
+            const crop = single ? buildSingleBlockCrop(loaded.imageData, batch.retryBlocks[0])
+              : buildContactSheet(loaded.imageData, batch.retryBlocks);
+            const batchRequest = requestForBatch(request, batch, crop.dataUrl);
+            if (single) batchRequest.singleBlockRetry = true;
             return runBatch(batchRequest, batch);
           }
         );
@@ -742,19 +773,27 @@ async function translateEntry(initialEntry: ImageEntry): Promise<string> {
         return result;
       }, translationBudgetMs, request.requestId);
       assertCurrentEntry(entry, generation);
-      const timedOutWithResults = entry.state.entries.length > 0 && (Date.now() >= translationDeadline || providerResult.warning?.split("; ").includes("partial-coverage"));
-      if (Date.now() >= translationDeadline && !timedOutWithResults) throw new PhaseTimeoutError("translating", translationBudgetMs);
-      if (timedOutWithResults) entry.state.warning = [entry.state.warning, "partial-coverage-timeout"].filter(Boolean).join("; ");
-      // A stale translation must not authorize an erase for an empty current result.
-      const transcribedIds = new Set(providerResult.entries.filter(item => item.sourceText?.trim()).map(item => item.blockId));
-      const previousCrops = renderEntries.filter(item => transcribedIds.has(item.blockId));
-      updateCrops(mergeTranslationEntries(previousCrops, providerResult.entries));
-      const terms = [...new Set(request.glossary?.map(item => item?.to).filter(term => typeof term === "string" && term.length > 1))];
+      updateCrops(providerResult.entries);
+      // Promote actual crop transcripts to confirmed sources. A confirmed
+      // source cannot be dropped by skip flags, empty replies or timeouts.
+      for (const block of blocks) {
+        const transcript = providerResult.entries.find(item => item.blockId === block.id)?.sourceText
+          || providerResult.skippedSources?.[block.id];
+        if (transcript?.trim()) block.sourceText = transcript;
+      }
+      const required = blocks.filter(block => block.sourceText.trim() && !isCreditLine(block));
+      const unresolved = planCoverage(required, entry.state.entries, []).uncoveredBlocks;
+      entry.state.uncoveredBlocks = unresolved;
+      if (Date.now() >= translationDeadline) throw new PhaseTimeoutError("translating", translationBudgetMs);
+      if (unresolved.length || !required.length) throw new RegionCoverageError("Missing translation regions: " + unresolved.join(","));
+      const reviewed = reviewPageLanguage(entry.state.entries, request.targetLang, request.glossary);
+      entry.state.entries = reviewed.entries;
+      const terms = reviewed.terms;
       const draw = () => host.renderTranslation(entry.state.pageId, entry.element, getImageGeometry(entry.element),
         loaded.imageData, blocks, entry.state.entries, providerResult.skippedBlocks, art.protectedRects, terms, creditRects);
       const renderingBudgetMs = Math.max(1, (translationDeadline + TRANSLATION_TERMINAL_GRACE_MS - WATCHDOG_GRACE_MS) - Date.now());
       const renderingTimeoutMs = Math.min(
-        Math.max(phaseTimeoutMs("rendering"), Math.min(120_000, renderEntries.length * 2_000)) + (visionPending ? PAGE_VISION_TIMEOUT_MS : 0),
+        Math.max(phaseTimeoutMs("rendering"), Math.min(120_000, entry.state.entries.length * 2_000)),
         renderingBudgetMs
       );
       enterPhase(entry, "rendering", renderingTimeoutMs);
@@ -769,27 +808,17 @@ async function translateEntry(initialEntry: ImageEntry): Promise<string> {
           ]), Math.min(1000, renderingTimeoutMs / 4)).catch(() => undefined);
           assertCurrentEntry(entry, generation);
         }
-        // Show crop translations immediately. An empty fallback never replaces this layer.
-        const preview = visionPending && renderEntries.length ? await draw() : undefined;
-        const fallback = await vision;
         assertCurrentEntry(entry, generation);
-        if (preview && !filled.size) return preview;
-        if (filled.size) {
-          providerResult.skippedBlocks = providerResult.skippedBlocks.filter(id => !filled.has(id));
-          providerResult.uncoveredBlocks = providerResult.uncoveredBlocks.filter(id => !filled.has(id));
-          entry.state.skippedRegions = entry.state.skippedRegions?.filter(id => !filled.has(id));
-          entry.state.skippedReasons = entry.state.skippedReasons?.filter(item => !filled.has(item.blockId));
-        }
-        blocks.push(...fallback.blocks);
-        // Only the winning transcription can authorize an updated erase area.
-        for (const [index, block] of blocks.entries()) {
-          const refined = fallback.refinements.get(block.id);
-          if (refined && filled.has(block.id)) blocks[index] = refined;
-        }
         return draw();
       }, renderingTimeoutMs);
       assertCurrentEntry(entry, generation);
       entry.state.entries = rendered.entries;
+      const notPainted = planCoverage(required, rendered.entries, []).uncoveredBlocks;
+      if (notPainted.length) {
+        host.clearPage(entry.state.pageId);
+        entry.state.uncoveredBlocks = notPainted;
+        throw new RegionCoverageError("Unplaced translation regions: " + notPainted.join(","));
+      }
       entry.state.cached = providerResult.cached && !entry.state.pageVision?.added && !entry.state.pageVision?.backfilled;
       entry.state.warning = [entry.state.warning, providerResult.warning].filter(Boolean).join("; ") || undefined;
       entry.state.uncoveredBlocks = [...(providerResult.uncoveredBlocks ?? [])];
@@ -827,26 +856,21 @@ async function translateEntry(initialEntry: ImageEntry): Promise<string> {
       // attempt's regions instead, and never credit crops that were never drawn.
       publishCoverage(entry, attempt.detected, /timeout|exceeded/i.test(rawMessage) ? "translation-timeout" : "translation-failed");
     }
-    if (/TRANSLATE_TIMEOUT|translating phase exceeded/i.test(rawMessage) && entry.state.entries.length > 0) {
-      entry.phase = "ready";
-      entry.state.phase = "ready";
-      entry.state.warning = [entry.state.warning, "partial-coverage-timeout"].filter(Boolean).join("; ");
-      entry.state.errors = [];
-      entry.state.showingTranslation = true;
-      entry.state.updatedAt = Date.now();
-      refreshButton(entry);
-      publishDebugSnapshot();
-      return entry.state.pageId;
-    }
     const staleElement = !entry.element.isConnected || /Image left the document|STALE_ELEMENT/i.test(rawMessage);
     const message = staleElement ? STALE_ELEMENT_ERROR : rawMessage;
     recordTranslationFailure(entry, "failed", message);
+    if (error instanceof RegionCoverageError) throw error;
     throw new Error(message);
   } finally {
     if (entry.phase === "detecting" || entry.phase === "translating" || entry.phase === "rendering") {
       recordTranslationFailure(entry, "failed", entry.state.errors[0] ?? "Translation failed");
     }
   }
+}
+
+/** The source or layout needs correction; only an explicit retry should resubmit it. */
+class RegionCoverageError extends Error {
+  readonly retryable = false;
 }
 
 function toggleEntry(pageId: string): void {
@@ -989,10 +1013,10 @@ function handleMainWorldRequest(event: MessageEvent): void {
 }
 
 function scheduleDebugSnapshot(): void {
-  if (debugSnapshotTimer !== undefined) return;
+  if (!settings.debug || debugSnapshotTimer !== undefined) return;
   debugSnapshotTimer = window.setTimeout(() => {
     debugSnapshotTimer = undefined;
-    publishDebugSnapshotNow();
+    if (settings.debug) publishDebugSnapshotNow();
   }, 32);
 }
 function publishDebugSnapshot(): void { scheduleDebugSnapshot(); }

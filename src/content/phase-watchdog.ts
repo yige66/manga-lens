@@ -11,16 +11,7 @@ export type PhaseWatchdogTick = (entry: ImageEntry) => void;
 
 function markTranslationDeadlineBreached(entry: ImageEntry): void {
   entry.state.deadlineBreaches = (entry.state.deadlineBreaches ?? 0) + 1;
-  if ((entry.state.entries?.length ?? 0) > 0) {
-    entry.phaseWatchdog = undefined;
-    entry.phase = "ready";
-    entry.state.phase = "ready";
-    entry.state.warning = [entry.state.warning, "partial-coverage-timeout"].filter(Boolean).join("; ");
-    entry.state.errors = [];
-    entry.state.showingTranslation = true;
-    entry.state.updatedAt = Date.now();
-    return;
-  }
+  // Translations in memory are not proof of an accepted canvas.
   markEntryFailed(entry, "TRANSLATE_TIMEOUT");
 }
 

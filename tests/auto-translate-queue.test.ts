@@ -68,4 +68,17 @@ describe("automatic translation queue", () => {
     expect(translate).not.toHaveBeenCalled();
     expect(q.size).toBe(0);
   });
+
+  it("does not resubmit a whole page after region repairs are exhausted, but allows a manual retry", async () => {
+    const translate = vi.fn().mockRejectedValueOnce(Object.assign(new Error("missing source pair"), { retryable: false }))
+      .mockResolvedValueOnce(undefined);
+    const q = queue(translate);
+    const page = entry("missing-pair");
+    await q.enqueue(page);
+    expect(translate).toHaveBeenCalledTimes(1);
+    expect(page.state.phase).toBe("failed");
+    expect(page.state.autoQueued).toBe(false);
+    await q.request(page);
+    expect(translate).toHaveBeenCalledTimes(2);
+  });
 });

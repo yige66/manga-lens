@@ -96,6 +96,7 @@ describe("image translation switch", () => {
   });
 
   async function loadButton() {
+    await mockText();
     const { ImageScanner } = await import("../src/content/scanner.js");
     const { AutoTranslateQueue } = await import("../src/content/auto-translate-queue.js");
     const { OverlayHost } = await import("../src/content/overlay-host.js");
@@ -103,12 +104,34 @@ describe("image translation switch", () => {
     const request = vi.spyOn(AutoTranslateQueue.prototype, "request").mockResolvedValue(undefined);
     const visibility = vi.spyOn(OverlayHost.prototype, "setTranslationVisible");
     const fixture = await loadContent({ enabled: true, autoTranslate: false });
+    await vi.advanceTimersByTimeAsync(1);
     const entry = entries.mock.results.find((result) => result.type === "return" && result.value.length)?.value[0];
     expect(entry).toBeDefined();
     const button = fixture.createElement.mock.results.find((result) => result.value.tag === "button")!.value;
     const click = button.addEventListener.mock.calls.find(([type]: [string]) => type === "click")![1] as () => void;
     return { entry, button, click, request, visibility };
   }
+
+  async function mockText() {
+    const local = await import("../src/content/preflight.js");
+    return vi.spyOn(local, "recognizeImage").mockResolvedValue([
+      { rect: { x: 2, y: 2, w: 85, h: 21 }, confidence: 95, sourceText: "HELLO!" }
+    ]);
+  }
+
+  it("ignores a late OCR result after a reader has recycled the same image", async () => {
+    let finish!: (value: import("../src/detect/recognition.js").RecognizedRegion[]) => void;
+    const local = await mockText();
+    local.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })).mockResolvedValue([]);
+    const { doc, callbacks, createElement } = await loadContent({ enabled: true, autoTranslate: false });
+    Object.assign(doc.images[0], { currentSrc: "blank.png", src: "blank.png" });
+    callbacks[0]();
+    await vi.advanceTimersByTimeAsync(1);
+    finish([{ rect: { x: 30, y: 15, w: 20, h: 20 }, confidence: 95, sourceText: "GO!" }]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(local).toHaveBeenCalledTimes(2);
+    expect(createElement).not.toHaveBeenCalledWith("button");
+  });
 
   it("hides a ready translation on button click and labels the button 译", async () => {
     const { entry, button, click, request, visibility } = await loadButton();
@@ -142,7 +165,7 @@ describe("image translation switch", () => {
     click();
     expect(button.textContent).toBe("原文");
     expect(button.style.right).toBe("6px");
-    entry.element.getBoundingClientRect = () => ({ right: 300, top: 20 });
+    entry.element.getBoundingClientRect = () => ({ left: 0, right: 300, top: 20, bottom: 420, width: 300, height: 400 });
     click();
     expect(button.textContent).toBe("译");
     expect(button.style.right).toBe("66px");
@@ -183,6 +206,18 @@ describe("image translation switch", () => {
     expect(createElement).not.toHaveBeenCalledWith("button");
   });
 
+  it.each(["bridge", "openai"])("never mounts a translation button before or after an empty detection (%s)", async provider => {
+    const pixels = await import("../src/content/image-pixels.js");
+    const detector = await import("../src/content/detect-runner.js");
+    const imageData = { data: new Uint8ClampedArray(400).fill(220), width: 10, height: 10 } as ImageData;
+    vi.spyOn(pixels, "readImage").mockResolvedValue({ imageData, source: "canvas" });
+    vi.spyOn(detector, "detectBlocksWithFallback").mockResolvedValue({ blocks: [], ms: 1, scale: 1 });
+    const { createElement } = await loadContent({ enabled: true, autoTranslate: false, provider });
+    expect(createElement).not.toHaveBeenCalledWith("button");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(createElement).not.toHaveBeenCalledWith("button");
+  });
+
   it("shows the selection card while image translation is off", async () => {
     const { listener, append, doc, imageLayer } = await loadContent({ enabled: false });
     listener.mock.calls[0][0]({ type: "ML_SHOW_TEXT_TRANSLATION", text: "Hi", translation: "Hello" });
@@ -203,39 +238,31 @@ describe("image translation switch", () => {
   });
 
   it.each(["enabled", "imageTranslationEnabled"])("clears completed image and document coverage when %s is disabled", async key => {
-    const pixels = await import("../src/content/image-pixels.js");
-    const detector = await import("../src/content/detect-runner.js");
-    const { OverlayHost } = await import("../src/content/overlay-host.js");
-    const imageData = { data: new Uint8ClampedArray(400).fill(255), width: 10, height: 10 } as ImageData;
-    vi.spyOn(pixels, "readImage").mockResolvedValue({ imageData, source: "canvas" });
-    vi.spyOn(detector, "detectBlocksWithFallback").mockResolvedValue({ blocks: [], ms: 1, scale: 1 });
-    vi.spyOn(OverlayHost.prototype, "drawDebug").mockImplementation(() => undefined);
-    vi.stubGlobal("getComputedStyle", () => ({}));
-    const { doc, createElement, toggle } = await loadContent({ enabled: true, autoTranslate: false, pageVisionFallback: false });
+    await mockText();
+    const { doc, toggle } = await loadContent({ enabled: true, autoTranslate: false, pageVisionFallback: false });
+    await vi.advanceTimersByTimeAsync(1);
     for (const node of [doc.images[0], doc.documentElement]) {
       node.removeAttribute = name => { if (name === "data-ml-coverage") delete node.dataset.mlCoverage; };
     }
-    const button = createElement.mock.results.find(result => result.value.tag === "button")!.value;
-    button.addEventListener.mock.calls.find(([type]: [string]) => type === "click")![1]();
-    await vi.advanceTimersByTimeAsync(1);
-    const report = doc.images[0].dataset.mlCoverage;
-    expect(report).toBeDefined();
-    expect(doc.documentElement.dataset.mlCoverage).toBe(report);
+    doc.images[0].dataset.mlCoverage = doc.documentElement.dataset.mlCoverage = '{"translated":1}';
     toggle(false, key);
     expect(doc.images[0].dataset.mlCoverage).toBeUndefined();
     expect(doc.documentElement.dataset.mlCoverage).toBeUndefined();
   });
 
   it("honors stored off before the first sweep and hides the image layer and pill on a live change", async () => {
+    await mockText();
     const { doc, createElement, toggle, imageLayer, remove } = await loadContent({ enabled: false, autoTranslate: false });
     expect(doc.documentElement.dataset.mlScan).toBeUndefined();
     expect(createElement).not.toHaveBeenCalledWith("button");
     toggle(true);
+    await vi.advanceTimersByTimeAsync(1);
     expect(createElement).toHaveBeenCalledWith("button");
     toggle(false);
     expect(imageLayer.hidden).toBe(true);
     expect(remove).toHaveBeenCalledOnce();
     toggle(true);
+    await vi.advanceTimersByTimeAsync(1);
     expect(imageLayer.hidden).toBe(false);
     expect(createElement.mock.calls.filter(([tag]) => tag === "button")).toHaveLength(2);
   });

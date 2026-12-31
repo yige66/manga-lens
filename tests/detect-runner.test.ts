@@ -37,6 +37,18 @@ function entry(): ImageEntry {
 }
 
 describe("detect runner fallbacks", () => {
+  it("keeps the image buffer in the local worker on a JSON-only extension channel", async () => {
+    const sendMessage = vi.fn((_message, respond) => respond({ ok: false, error: { code: "INVALID_MESSAGE" } }));
+    vi.stubGlobal("chrome", { runtime: { getManifest: () => ({ manifest_version: 3 }), sendMessage } });
+    const warn = vi.fn();
+    try {
+      const result = await detectBlocksWithFallback(fixture, {}, { detectInBlobWorker: async () => blobResult, warn });
+      expect(result).toEqual(blobResult);
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("does not start a second detection budget after the background timeout", async () => {
     vi.useFakeTimers();
     const blob = vi.fn(async () => blobResult);

@@ -1,6 +1,7 @@
 import { BridgeProvider } from "../providers/bridge.js";
 import { OpenAIProvider } from "../providers/openai.js";
-import { PAGE_VISION_PROMPT, PAGE_VISION_TIMEOUT_MS } from "../providers/page-vision.js";
+import { BRIDGE_PAGE_VISION_TIMEOUT_MS, PAGE_VISION_PROMPT, PAGE_VISION_TIMEOUT_MS } from "../providers/page-vision.js";
+import { recognizeLocal } from "./ocr.js";
 import { DEFAULT_SETTINGS, normalizeOpenAIModel, type BridgeProviderConfig, type DetectImagePayload, type ErrorCode, type MLMessage, type MLResponse, type OpenAIProviderConfig, type ProviderConfig, type ProviderRequest, type ScannerSettings } from "../shared/contracts.js";
 import { ProviderError } from "../shared/providers.js";
 import { describeMessageRejection, errorResponse, isOversizedPageVision, normalizeEnabled, normalizeTargetLang, resultResponse, validateMessage } from "../shared/validation.js";
@@ -86,6 +87,10 @@ chrome.storage?.onChanged?.addListener((changes, areaName) => {
     changed = true;
   }
   if (changed) {
+    if (changes.provider || changes.providerConfig || changes.targetLang || changes.pageVisionFallback ||
+        changes.imageTranslationEnabled || changes.openaiBaseUrl || changes.bridgeUrl) {
+      for (const controller of activeTranslations.values()) controller.abort();
+    }
     service = createTranslationService();
     void cache.clear();
   }
@@ -95,15 +100,29 @@ async function routeMessage(message: MLMessage): Promise<MLResponse<unknown>> {
   await settingsReady;
   switch (message.type) {
     case "ML_GET_SETTINGS": return resultResponse(message.requestId, publicSettings());
+    case "ML_RECOGNIZE":
+      if (!settings.enabled || !settings.imageTranslationEnabled) return resultResponse(message.requestId, []);
+      return resultResponse(message.requestId, await recognizeLocal(message.payload.dataUrl));
     case "ML_PAGE_VISION": {
-      if (!settings.enabled || !settings.pageVisionFallback || settings.provider !== "openai" || !settings.providerConfig.enabled) return resultResponse(message.requestId, null);
-      const provider = new OpenAIProvider({ ...openaiConfig(), timeoutMs: PAGE_VISION_TIMEOUT_MS });
-      const payload = message.payload;
-      const content = await provider.pageVision(
-        payload.kind === "page-vision" ? payload.image_url.url : payload.dataUrl,
-        payload.kind === "page-vision" ? payload.prompt : PAGE_VISION_PROMPT,
-        settings.glossary, settings.targetLang);
-      return resultResponse(message.requestId, content);
+      if (!settings.enabled || !settings.imageTranslationEnabled || !settings.pageVisionFallback ||
+          !settings.providerConfig.enabled) return resultResponse(message.requestId, null);
+      const { requestId, payload } = message;
+      if (payload.kind === "page-vision" && payload.provider && payload.provider !== settings.provider)
+        return errorResponse(requestId, "STALE", "Translation mode changed", false);
+      const image = payload.kind === "page-vision" ? payload.image_url.url : payload.dataUrl;
+      const controller = new AbortController();
+      activeTranslations.set(requestId, controller);
+      try {
+        const content = settings.provider === "bridge"
+          ? await new BridgeProvider({ ...bridgeConfig(), timeoutMs: BRIDGE_PAGE_VISION_TIMEOUT_MS })
+            .pageVision(image, settings.glossary, settings.targetLang, controller.signal)
+          : await new OpenAIProvider({ ...openaiConfig(), timeoutMs: PAGE_VISION_TIMEOUT_MS })
+            .pageVision(image, PAGE_VISION_PROMPT, settings.glossary, settings.targetLang, controller.signal);
+        if (controller.signal.aborted) return errorResponse(requestId, "PROVIDER_TIMEOUT", "Page request aborted", false);
+        return resultResponse(requestId, content);
+      } finally {
+        if (activeTranslations.get(requestId) === controller) activeTranslations.delete(requestId);
+      }
     }
     case "ML_LOAD_IMAGE": return loadImage(message.requestId, message.payload.url);
     case "ML_DETECT_IMAGE": return detectImage(message.requestId, message.payload);
@@ -134,7 +153,9 @@ function createBackgroundDetectWorker(): DetectWorkerLike {
 }
 
 async function translateImage(requestId: string, request: ProviderRequest): Promise<MLResponse<unknown>> {
-  if (!settings.enabled) return errorResponse(requestId, "PROVIDER_REJECTED", "Manga Lens disabled", false);
+  if (!settings.enabled || !settings.imageTranslationEnabled || !settings.providerConfig.enabled)
+    return errorResponse(requestId, "PROVIDER_REJECTED", "Image translation disabled", false);
+  if (request.provider !== settings.provider) return errorResponse(requestId, "STALE", "Translation mode changed", false);
   const controller = new AbortController();
   activeTranslations.set(requestId, controller);
   try {

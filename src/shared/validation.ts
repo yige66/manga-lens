@@ -68,6 +68,7 @@ export function validateProviderRequest(value: unknown): value is ProviderReques
   if (request.generation !== undefined && (!Number.isInteger(request.generation) || request.generation < 0)) return false;
   if (request.detectorVersion !== undefined && !safeId(request.detectorVersion)) return false;
   if (request.styleVersion !== undefined && !safeId(request.styleVersion)) return false;
+  if (request.pageContext !== undefined && (typeof request.pageContext !== "string" || request.pageContext.length > 4096)) return false;
   if (!request.blocks.every((block) => validateTextBlock(block, { width: image.width, height: image.height }))) return false;
   const textLength = request.blocks.reduce((sum, block) => sum + block.sourceText.length, 0);
   if (textLength > MAX_TEXT_UNITS * 4) return false;
@@ -123,6 +124,8 @@ function pageVisionRejection(payload: unknown): string {
   // Only the legacy dataUrl format can omit kind and prompt.
   if (url === undefined || kind !== undefined || image !== undefined) {
     if (kind !== "page-vision") return "page-vision:kind";
+    const provider = own(payload, "provider");
+    if (provider !== undefined && provider !== "bridge" && provider !== "openai") return "page-vision:provider";
     if (typeof own(payload, "prompt") !== "string") return "page-vision:prompt";
     if (url !== undefined) return "page-vision:image-url";
     url = own(image, "url");
@@ -148,6 +151,11 @@ export function describeMessageRejection(value: unknown): string {
   if (typeof type !== "string" || !type) return "type";
   if (["ML_GET_SETTINGS", "ML_GET_STATE", "ML_GET_METRICS", "ML_CANCEL_TRANSLATE_IMAGE"].includes(type)) return "";
   const payload = own(value, "payload");
+  if (type === "ML_RECOGNIZE") {
+    const url = own(payload, "dataUrl");
+    return typeof url === "string" && url.length <= 12 * 1024 * 1024 &&
+      /^data:image\/png;base64,iVBORw0KGgo[a-z0-9+/]+={0,2}$/i.test(url) ? "" : "invalid-ocr-image";
+  }
   if (type === "ML_PAGE_VISION") return pageVisionRejection(payload);
   if (type === "ML_LOAD_IMAGE") return typeof own(payload, "url") === "string" && /^https?:/i.test(own(payload, "url") as string) ? "" : "payload";
   if (type === "ML_DETECT_IMAGE") return payload && typeof payload === "object" && validateDetectPayload(payload) ? "" : "payload";

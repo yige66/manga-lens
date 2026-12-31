@@ -2,7 +2,7 @@ import type { EntryStyle, TextBlock, TranslationEntry } from "../shared/contract
 import { constrainEntryStyle } from "./analyze.js";
 
 /**
- * Choose one face and stroke for the image before any canvas measurements.
+ * Choose the default face and stroke for the image before canvas measurements.
  * Inferred styles describe the source lettering, so only a strict majority of
  * explicit requests for the same packaged face and weight can change the default.
  * The result belongs to this render pass and never mutates cached provider data.
@@ -34,7 +34,24 @@ export function pageLettering(entries: readonly TranslationEntry[]) {
     const vertical = block.orientation === "v" ||
       (block.orientation === "unknown" && block.rect.h > block.rect.w * 2);
     const orientation = entry.style.inferred ? (vertical ? "v" : "h") : entry.style.orientation;
-    return { ...template, orientation, lineCount: Math.max(1, entry.lines?.length ?? 1) };
+    const style = { ...template, orientation, lineCount: Math.max(1, entry.lines?.length ?? 1) };
+    const local = entry.style;
+    // Keep the page baseline for inconsistent suggestions; only a bounded
+    // ink treatment may override it. Never install arbitrary CSS paint values.
+    const hex = /^#[0-9a-f]{6}$/i;
+    if (local.outline <= 3 && (local.shadow ?? 0) <= 3) {
+      if (local.outline > 0 && local.outlineColor && hex.test(local.outlineColor)) {
+        style.outline = local.outline;
+        style.outlineColor = local.outlineColor;
+      }
+      if (local.shadow && local.shadow > 0 && local.shadowColor && hex.test(local.shadowColor)) {
+        style.shadow = local.shadow;
+        style.shadowColor = local.shadowColor;
+      }
+      if (local.slant && Math.abs(local.slant) <= 25) style.slant = local.slant;
+      if (style.slant || style.shadow || style.outline > 1 || (local.inferred && local.weight >= 600)) style.weight = local.weight;
+    }
+    return style;
   };
 }
 

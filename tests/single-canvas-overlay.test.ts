@@ -39,6 +39,7 @@ class FakeElement {
 }
 
 class FakeContext {
+  transform(..._matrix: number[]): void { this.operations.push("transform"); }
   fillText(): void { this.operations.push("fillText"); }
   strokeText(): void { this.operations.push("strokeText"); }
   readonly operations: string[] = [];
@@ -178,6 +179,29 @@ it("keeps an image button behind the selection card out of the tab order only wh
   expect(button.style.visibility).toBe("");
 });
 
+it("hides stale image buttons off screen, on collapsed or hidden images, and restores them on return", () => {
+  const host = new OverlayHost(document);
+  const image = document.createElement("img");
+  const entry = createImageEntry(image, DEFAULT_SETTINGS);
+  const button = host.button(entry, vi.fn());
+  Object.assign(window, { innerWidth: 390, innerHeight: 750 });
+  let showing = true;
+  image.checkVisibility = () => showing;
+  const showAt = (left: number, top: number, width = 300, height = 600) => {
+    image.getBoundingClientRect = () => ({ x: left, y: top, left, top, width, height, right: left + width, bottom: top + height }) as DOMRect;
+    host.updateButton(button, entry);
+    return button.style.visibility;
+  };
+  expect(showAt(0, -600)).toBe("hidden");
+  expect(showAt(390, 0)).toBe("hidden");
+  expect(showAt(0, 750)).toBe("hidden");
+  expect(showAt(0, 0, 0, 0)).toBe("hidden");
+  showing = false;
+  expect(showAt(0, 0)).toBe("hidden");
+  showing = true;
+  expect(showAt(0, -100)).toBe("");
+});
+
 it("shows an empty result only after the final count and keeps failure retries and later translations usable", () => {
   const host = new OverlayHost(document);
   const entry = createImageEntry(document.createElement("img"), DEFAULT_SETTINGS);
@@ -221,6 +245,257 @@ describe("pre-render drops", () => {
   }
 
   const black = { width: 150, height: 90, data: new Uint8ClampedArray(150 * 90) };
+
+  it.each([true, false])("anchors a shifted box on its lettering, clears the last line and preserves the panel (vision=%s)", async vision => {
+    const put = vi.spyOn(FakeContext.prototype, "putImageData");
+    const input = { ...block, rect: { x: 12, y: 13, w: 94, h: 43 }, ...(vision ? { source: "vision" as const, forcePlate: true } : {}) };
+    const data = new Uint8ClampedArray(150 * 90 * 4).fill(255);
+    const pixel = (x: number, y: number) => (y * 150 + x) * 4;
+    for (let y = 0; y < 90; y++) data.fill(0, pixel(44, y), pixel(44, y) + 3);
+    // The reported region straddles a rule and misses the tail of every line.
+    for (const top of [20, 34, 48, 62]) for (let left = 56; left < 120; left += 8) {
+      for (let y = top; y < top + 10; y++) {
+        for (let x = left; x < left + 6; x++) if (x === left || x === left + 5 || y === top) data.fill(0, pixel(x, y), pixel(x, y) + 3);
+      }
+    }
+    const sentence = { ...normal, sourceText: "I DON'T THINK WE CAN FIND THE SAME TYPE.", translatedText: "我觉得我们找不到同款钥匙。" };
+    const result = await renderEntries([sentence], [input], data);
+    const { textRect, lines, status } = result.entries[0];
+    expect(status).toBe("translated");
+    expect(lines?.join("")).toBe(sentence.translatedText);
+    expect(textRect.x).toBeGreaterThan(46);
+    expect(textRect.x + textRect.w).toBeLessThanOrEqual(127);
+    expect(textRect.y + textRect.h / 2).toBeCloseTo(46, -1);
+    const pixels = put.mock.calls[0][0].data;
+    expect(pixels[pixel(44, 36) + 3]).toBe(0);
+    expect(pixels[pixel(23, 36) + 3]).toBe(0);
+    expect(pixels[pixel(117, 68) + 3]).toBe(255);
+  });
+
+  it("keeps transcribed sound effects on their own ink and uses the slanted local style", async () => {
+    const transform = vi.spyOn(FakeContext.prototype, "transform");
+    const put = vi.spyOn(FakeContext.prototype, "putImageData");
+    const data = new Uint8ClampedArray(150 * 90 * 4).fill(255);
+    const pixel = (x: number, y: number) => (y * 150 + x) * 4;
+    for (let i = 0; i < data.length; i += 4) data.fill(184, i, i + 3);
+    for (let i = 0; i < 6; i++) {
+      const top = 24 + i * 2, left = 30 + i * 9;
+      for (let y = top; y < top + 9; y++) for (let x = left; x < left + 6; x++) {
+        if (x <= left + 1 || y === top || y === top + 8) data.fill(0, pixel(x, y), pixel(x, y) + 3);
+      }
+    }
+    const input = { ...block, source: "vision" as const, forcePlate: true, rect: { x: 26, y: 22, w: 60, h: 22 } };
+    const result = await renderEntries([{ ...normal, sourceText: "SQUEAK", translatedText: "吱呀" }], [input], data);
+    expect(result.entries[0].status).toBe("translated");
+    expect(result.entries[0].style.slant).toBeCloseTo(12.53, 0);
+    expect(transform).toHaveBeenCalled();
+    expect(result.finalFallbacks).toBe(0);
+    const pixels = put.mock.calls[0][0].data;
+    expect(pixels[pixel(28, 42) + 3]).toBe(0);
+    expect([...pixels.slice(pixel(30, 25), pixel(30, 25) + 4)]).toEqual([184, 184, 184, 255]);
+  });
+
+  it("clears joined letters on a baseline without touching the panel rule or a separate stroke", async () => {
+    const put = vi.spyOn(FakeContext.prototype, "putImageData");
+    const data = new Uint8ClampedArray(150 * 90 * 4).fill(255);
+    const pixel = (x: number, y: number) => (y * 150 + x) * 4;
+    const ink = (x: number, y: number) => data.fill(0, pixel(x, y), pixel(x, y) + 3);
+    for (let x = 0; x < 150; x++) ink(x, 11);
+    for (let x = 20; x < 116; x++) {
+      if (x >= 52 && x < 92) ink(x, 26);
+      if (x % 8 >= 6) continue;
+      for (let y = 20; y < 32; y++) if (x % 8 < 2 || x % 8 >= 4 || y === 31) ink(x, y);
+    }
+    for (let x = 48; x < 90; x++) ink(x, 48);
+    const input = { ...block, source: "vision" as const, forcePlate: true };
+    await renderEntries([{ ...normal, sourceText: "HELLO FRIENDS", translatedText: "大家好" }], [input], data);
+    const pixels = put.mock.calls[0][0].data;
+    expect(pixels[pixel(64, 23) + 3]).toBe(255);
+    expect(pixels[pixel(64, 11) + 3]).toBe(0);
+    expect(pixels[pixel(64, 48) + 3]).toBe(0);
+  });
+
+  it("replaces large white display letters on dark artwork without a rectangular plate", async () => {
+    const put = vi.spyOn(FakeContext.prototype, "putImageData");
+    const data = new Uint8ClampedArray(150 * 90 * 4).fill(255);
+    const pixel = (x: number, y: number) => (y * 150 + x) * 4;
+    for (let y = 0; y < 90; y++) for (let x = 0; x < 150; x++) {
+      const cell = (x - 15) % 20;
+      const letter = x >= 15 && x < 135 && y >= 22 && y < 56 && cell < 15 && (cell < 6 || y < 29 || y >= 48);
+      const fringe = x >= 15 && x < 135 && y >= 21 && y <= 56 && cell <= 15;
+      if (!letter) data.fill(fringe ? 94 : 4 + (x + y) % 12, pixel(x,y), pixel(x,y) + 3);
+    }
+    const input = { ...block, source: "vision" as const, forcePlate: false, rect: { x: 12, y: 20, w: 126, h: 38 } };
+    const result = await renderEntries([{ ...normal, sourceText: "SUMMER", translatedText: "盛夏" }], [input], data);
+    const pixels = put.mock.calls[0][0].data;
+    expect(result.entries[0].style.color).toBe("#ffffff");
+    expect(result.entries[0].style.fontSize).toBeGreaterThan(22);
+    expect(pixels[pixel(17, 30) + 3]).toBe(255);
+    expect(pixels[pixel(17, 30)]).toBeLessThan(25);
+    expect(pixels[pixel(32, 38) + 3]).toBe(0);
+  });
+
+  it.each([[true, "呼——"], [false, "呼——"], [true, "擦……"]] as const)("rotates vertical sound punctuation (vision=%s, %s)", async (vision, translatedText) => {
+    const transform = vi.spyOn(FakeContext.prototype, "transform");
+    const target = { ...block, rect: { x: 28, y: 5, w: 32, h: 80 },
+      ...(vision ? { source: "vision" as const, forcePlate: false } : {}) };
+    const data = new Uint8ClampedArray(150 * 90 * 4).fill(255);
+    for (let i = 0; i < 5; i++) {
+      const top = 8 + 15 * i, left = 32 + 4 * i;
+      for (let y = top; y < top + 13; y++) for (let x = left; x < left + 8; x++) {
+        const offset = (150 * y + x) * 4;
+        if (x === left || y === top || y === top + 12) data.fill(0, offset, offset + 3);
+      }
+    }
+    const sound = { ...normal, sourceText: "FWOOO", translatedText,
+      style: { ...normal.style, inferred: true, orientation: "v" as const, slant: -15 } };
+    const { entries: [entry] } = await renderEntries([sound], [target], data);
+    expect(entry.status).toBe("translated");
+    expect(entry.style.orientation).toBe("v");
+    expect(entry.style.weight).toBeGreaterThanOrEqual(600);
+    expect(entry.style.fontSize).toBeGreaterThanOrEqual(14);
+    expect(entry.style.slant).toBeLessThan(-4);
+    expect(entry.lines?.join("")).toBe(sound.translatedText);
+    expect(transform.mock.calls.filter(([a, b]) => a === 0 && b === 1)).toHaveLength(2);
+  });
+
+  it("keeps local emphasis and an ink gutter when a narrow caption has no isolated glyphs", async () => {
+    const target = { ...block, source: "vision" as const, forcePlate: true, rect: { x: 31, y: 5, w: 42, h: 80 } };
+    const caption = { ...normal, sourceText: "AN AMAZING EXAMINATION!!", translatedText: "惊人的试探",
+      style: { ...normal.style, inferred: true, weight: 700 as const } };
+    const { entries: [entry] } = await renderEntries([caption], [target]);
+    expect(entry.status).toBe("translated");
+    expect(entry.style.weight).toBe(700);
+    expect(entry.textRect.x).toBeGreaterThanOrEqual(34);
+    expect(entry.textRect.x + entry.textRect.w).toBeLessThanOrEqual(70);
+  });
+
+  it("preserves a sleeve contour flanking a connected sound annotation, even inside its loose box", async () => {
+    const put = vi.spyOn(FakeContext.prototype, "putImageData");
+    const data = new Uint8ClampedArray(150 * 90 * 4).fill(255);
+    const pixel = (x: number, y: number) => (y * 150 + x) * 4;
+    const ink = (x: number, y: number) => data.fill(0, pixel(x, y), pixel(x, y) + 3);
+    for (let x = 15; x < 93; x++) ink(x, 28 - Math.floor(x / 7));
+    for (let x = 40; x < 75; x++) {
+      const top = 30 + Math.floor((x - 40) / 4);
+      for (let y = 0; y < 11; y++) if (y === 0 || y === 10 || x % 6 < 2) ink(x, top + y);
+    }
+    const target = { ...block, source: "vision" as const, forcePlate: false, rect: { x: 35, y: 19, w: 46, h: 32 } };
+    const sound = { ...normal, sourceText: "SWISH...", translatedText: "唰……",
+      style: { ...normal.style, inferred: true, slant: 15 } };
+    const result = await renderEntries([sound], [target], data);
+    const pixels = put.mock.calls[0][0].data;
+    expect(result.entries[0].status).toBe("translated");
+    expect(pixels[pixel(54, 33) + 3]).toBe(255);
+    expect(pixels[pixel(42, 22) + 3]).toBe(0);
+    expect(pixels[pixel(35, 23) + 3]).toBe(0);
+  });
+
+  it("repairs hollow sound dots with clean nearby screen tone, including the white centers", async () => {
+    const put = vi.spyOn(FakeContext.prototype, "putImageData");
+    const data = new Uint8ClampedArray(150 * 90 * 4).fill(255);
+    const pixel = (x: number, y: number) => (y * 150 + x) * 4;
+    const shade = (x: number, y: number, n: number) => data.fill(n, pixel(x, y), pixel(x, y) + 3);
+    for (let y = 47; y < 90; y++) for (let x = 0; x < 150; x++) shade(x, y, (x + y) % 2 ? 204 : 232);
+    for (let y = 0; y < 90; y++) shade(36, y, 0);
+    for (const top of [9, 24, 39, 54, 69]) {
+      for (let y = 0; y < 9; y++) for (let x = 0; x < 9; x++)
+        shade(47 + x, top + y, x === 0 || x === 8 || y === 0 || y === 8 ? 0 : 255);
+    }
+    const target = { ...block, source: "vision" as const, forcePlate: false, rect: { x: 41, y: 6, w: 22, h: 75 } };
+    await renderEntries([{ ...normal, sourceText: "ドン・・・", translatedText: "咚……" }], [target], data);
+    const pixels = put.mock.calls[0][0].data;
+    for (const x of [47, 51, 52, 55]) {
+      expect(pixels[pixel(x, 73) + 3]).toBe(255);
+      expect(pixels[pixel(x, 73)]).toBe((x + 73) % 2 ? 204 : 232);
+    }
+    expect(pixels[pixel(36, 73) + 3]).toBe(0);
+  });
+
+  it("keeps tiny angled sound annotations bold and legible inside their own clip", async () => {
+    vi.spyOn(FakeContext.prototype, "measureText").mockImplementation(function (this: FakeContext, text: string) {
+      const size = Number(/(\d+)px/.exec((this as unknown as CanvasRenderingContext2D).font)?.[1] ?? 10);
+      return { width: size * text.length, actualBoundingBoxAscent: size * 0.8 };
+    });
+    const target = { ...block, source: "vision" as const, forcePlate: false, rect: { x: 35, y: 25, w: 40, h: 21 } };
+    const sound = { ...normal, sourceText: "RUSTLE...", translatedText: "沙……",
+      style: { ...normal.style, inferred: true, slant: -20 } };
+    const data = new Uint8ClampedArray(150 * 90 * 4).fill(255);
+    for (let x = 40; x < 70; x++) {
+      const top = 29 + Math.round((x - 40) * 0.3);
+      for (let y = top; y <= top + 3; y++) data.fill(0, (150 * y + x) * 4, (150 * y + x) * 4 + 3);
+    }
+    const { entries: [entry] } = await renderEntries([sound], [target], data);
+    expect(entry.status).toBe("translated");
+    expect(entry.style.weight).toBeGreaterThanOrEqual(600);
+    expect(entry.style.fontSize).toBeGreaterThanOrEqual(12);
+    expect(entry.style.slant).toBeGreaterThan(5);
+    const radians = entry.style.slant! * Math.PI / 180;
+    expect(entry.textRect.w * Math.cos(radians) + entry.textRect.h * Math.sin(radians)).toBeLessThanOrEqual(target.rect.w);
+    expect(entry.textRect.h * Math.cos(radians) + entry.textRect.w * Math.sin(radians)).toBeLessThanOrEqual(target.rect.h);
+    expect(entry.lines?.join("")).toBe(sound.translatedText);
+  });
+
+  it("preserves artwork beneath an unclustered vision region on textured paper", async () => {
+    const put = vi.spyOn(FakeContext.prototype, "putImageData");
+    const data = new Uint8ClampedArray(150 * 90 * 4).fill(255);
+    for (let y = 0; y < 90; y++) for (let x = 0; x < 150; x++) {
+      const offset = (y * 150 + x) * 4;
+      data.fill((x + y) % 2 ? 150 : 220, offset, offset + 3);
+    }
+    const target = { ...block, source: "vision" as const, forcePlate: true };
+    const result = await renderEntries([{ ...normal, translatedText: "你好" }], [target], data);
+    expect(result.entries[0].status).toBe("translated");
+    expect(result.rectPlates).toBe(0);
+    expect(put.mock.calls[0][0].data[(150 * 40 + 70) * 4 + 3]).toBe(0);
+  });
+
+  it("partitions slightly overlapping vision boxes before size selection", async () => {
+    const boxes = [15, 60].map((x, id) => ({ ...block, id, rect: { x, y: 15, w: 64, h: 56 }, source: "vision" as const, forcePlate: true }));
+    const entries = boxes.map(({ id, rect }) => ({ ...normal, id, blockId: id, textRect: rect,
+      translatedText: id ? "现在说这些还为时过早" : "我们才刚刚开始调查呢", sourceText: id ? "IT IS TOO SOON." : "WE JUST BEGAN." }));
+    for (const ordered of [boxes, [...boxes].reverse()]) {
+      const result = await renderEntries(entries, ordered);
+      expect(result.entries.map(e => e.status)).toEqual(["translated", "translated"]);
+      const [left, right] = result.entries.map(e => e.textRect);
+      expect(left.x + left.w).toBeLessThanOrEqual(right.x);
+    }
+  });
+
+  it.each([true, false])("preserves bounded local stroke, shadow and tilt without clipping the run (vision=%s)", async vision => {
+    const transform = vi.spyOn(FakeContext.prototype, "transform");
+    const target = vision ? { ...block, source: "vision" as const, forcePlate: true } : block;
+    const entry = { ...normal, sourceText: "CRASH!", translatedText: "哐当！",
+      style: { ...normal.style, weight: 700 as const, outline: 2, outlineColor: "#ffffff", shadow: 1,
+        shadowColor: "#777777", slant: -12 } };
+    const result = await renderEntries([entry], [target]);
+    expect(result.entries[0].style).toMatchObject({ weight: 700, outline: 2, outlineColor: "#ffffff", shadow: 1, slant: -12 });
+    expect(transform).toHaveBeenCalledOnce();
+    const { x, y, w, h } = result.entries[0].textRect;
+    const [a, b, c, d, e, f] = transform.mock.calls[0];
+    for (const px of [x, x + w]) for (const py of [y, y + h]) {
+      expect(a * px + c * py + e).toBeGreaterThanOrEqual(rect.x);
+      expect(a * px + c * py + e).toBeLessThanOrEqual(rect.x + rect.w);
+      expect(b * px + d * py + f).toBeGreaterThanOrEqual(rect.y);
+      expect(b * px + d * py + f).toBeLessThanOrEqual(rect.y + rect.h);
+    }
+  });
+
+  it.each([true, false])("keeps a short response inside its panel when a rule traverses the whole crop (vision=%s)", async vision => {
+    const target = vision ? { ...block, source: "vision" as const, forcePlate: true } : block;
+    const data = new Uint8ClampedArray(150 * 90 * 4).fill(255);
+    const pixel = (x: number, y: number) => (y * 150 + x) * 4;
+    for (let y = 0; y < 90; y++) data.fill(0, pixel(60, y), pixel(60, y) + 3);
+    for (let y = 30; y < 45; y++) data.fill(0, pixel(93, y), pixel(95, y));
+    const put = vi.spyOn(FakeContext.prototype, "putImageData");
+    const result = await renderEntries([{ ...normal, sourceText: "I", translatedText: "是我" }], [target], data);
+    const pixels = put.mock.calls[0][0].data;
+    expect(result.entries[0].status).toBe("translated");
+    expect(result.entries[0].textRect.x).toBeGreaterThan(63);
+    expect(pixels[pixel(60, 40) + 3]).toBe(0);
+    expect(pixels[pixel(25, 40) + 3]).toBe(0);
+    expect(pixels[pixel(94, 40) + 3]).toBe(255);
+  });
 
   it.each([true, false])("keeps impossible text out of the paint queue (vision=%s)", async (vision) => {
     const target = vision ? { ...block, source: "vision" as const, forcePlate: true } : block;
@@ -621,6 +896,21 @@ describe("pre-render drops", () => {
     expect(result.entries[0].status).toBe("translated");
     expect(result.entries[0].textRect.x).toBeGreaterThan(18);
     expect(result.entries[0].lines?.join("")).toBe("明天我们一起去图书馆吧");
+  });
+
+  it("leaves clearance at the narrow side of an asymmetric balloon", async () => {
+    const data = new Uint8ClampedArray(150 * 90 * 4).fill(255);
+    for (let y = 0; y < 90; y++) {
+      const x = 92 + Math.floor(Math.abs(y - 40) / 2);
+      const offset = (150 * y + x) * 4;
+      data.fill(0, offset, offset + 3);
+    }
+    const result = await renderEntries([{ ...normal, translatedText: "他也太喜欢他了！" }],
+      [{ ...block, rect: { x: 10, y: 10, w: 94, h: 69 }, source: "vision", forcePlate: true }], data);
+    const placed = result.entries[0];
+    expect(placed.status).toBe("translated");
+    expect(placed.textRect.x + placed.textRect.w).toBeLessThanOrEqual(90);
+    expect(placed.lines?.join("")).toBe(placed.translatedText);
   });
 
   it("recognizes dense lettering enclosed by a white margin only on a residual retry", () => {

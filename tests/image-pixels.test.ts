@@ -23,6 +23,16 @@ function setup(url: string) {
 
 function tainted(): never { throw new DOMException("Tainted canvas", "SecurityError"); }
 
+it("retains sparse lettering between white page sample points", async () => {
+  const { entry, pixels, getImageData } = setup("https://reader.test/sparse.png");
+  const data = new Uint8ClampedArray(128 * 128 * 4).fill(255);
+  for (let y = 12; y < 22; y++) for (const x of [12, 16, 20, 24, 28]) data.fill(0, (128*y+x)*4, (128*y+x)*4+3);
+  Object.assign(pixels, { width: 128, height: 128, data });
+  Object.assign(entry.element, { naturalWidth: 128, naturalHeight: 128 });
+  getImageData.mockReturnValue(pixels);
+  expect((await readImage(entry)).imageData.width).toBe(128);
+});
+
 it("waits for decode before drawing an incomplete image", async () => {
   const { entry, drawImage } = setup("https://reader.test/loading.png");
   let finish!: () => void;

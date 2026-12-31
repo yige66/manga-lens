@@ -7,9 +7,55 @@ import { styleFor } from "../src/providers/response.js";
 import { appendOrphanGroups, groupTranslationEntries, type TranslationGroup } from "../src/render/groups.js";
 import { makeRequest } from "./helpers/provider.js";
 
-const settings = { ...DEFAULT_SETTINGS, provider: "openai" as const };
+const settings = { ...DEFAULT_SETTINGS, debug: true, provider: "openai" as const };
 const image = { width: 1000, height: 2000 } as ImageData;
 const blocks = [{ ...makeRequest().blocks[0], id: 7, rect: { x: 10, y: 20, w: 100, h: 100 } }];
+
+it("does not publish transcripts, server URLs or raw replies to the reader outside debug mode", async () => {
+  const dataset: Record<string,string> = {};
+  vi.stubGlobal("document", { documentElement: { dataset } });
+  try {
+    await runPageVision(image, [], { ...settings, debug: false }, { request: async () => ({
+      lines: [{ en: "PRIVATE", zh: "保密", kind: "dialogue", box: [200, 500, 100, 40] }]
+    }) });
+    expect(dataset.mlVision ?? "").not.toMatch(/PRIVATE|api\.openai|保密/);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("stops page retries when the reader recycles the image", async () => {
+  const controller = new AbortController();
+  const request = vi.fn(async () => { controller.abort(); return { lines: [] }; });
+  const result = await runPageVision(image, [], settings, { request, signal: controller.signal });
+  expect(request).toHaveBeenCalledOnce();
+  expect(result.entries).toEqual([]);
+});
+
+it("keeps a word split by a line break out of final copy when the break leaked into Chinese", async () => {
+  const result = await runPageVision(image, [], settings, { request: async () => ({lines:[
+    { kind: "dialogue", en: "AN EXAM-INATION!", zh: "一场考—试！", box: [300, 400, 100, 80] }
+  ]}) });
+  expect(result.blocks).toHaveLength(1);
+  expect(result.entries).toEqual([]);
+});
+
+it.each(["bridge", "openai"] as const)("keeps each bubble, caption and small sound effect in %s", async provider => {
+  const lines = [
+    { en: "THREE DAYS LATER", zh: "三天后", kind: "caption", box: [30, 15, 155, 30] },
+    { en: "WE'VE ONLY BEEN SEARCHING FOR THREE DAYS!", zh: "我们才找了三天啊！", box: [800, 440, 145, 80] },
+    { en: "SQUEAK", zh: "吱呀", kind: "sfx", box: [41, 700, 25, 9], slant: 12, weight: 700 }
+  ];
+  const found = await runPageVision(image, [], { ...settings, provider }, { request: async () => ({ lines }) });
+  expect(found.entries.map(e => e.translatedText)).toEqual(["三天后", "我们才找了三天啊！", "吱呀"]);
+  expect(found.entries[2].style).toMatchObject({ slant: 12, weight: 700 });
+  expect(found.blocks[2]).toMatchObject({ forcePlate: false, rect: { x: 41, y: 1400, w: 25, h: 18 } });
+});
+
+it("retains the missing transcription's location for repair without drawing a placeholder", async () => {
+  const lines = [{ en: "Wait for me!", zh: "", box: [800, 440, 145, 80] }];
+  const found = await runPageVision(image, [], settings, { request: async () => ({ lines }) });
+  expect(found.entries).toHaveLength(0);
+  expect(found.blocks).toMatchObject([{ sourceText: "Wait for me!", rect: { x: 800, y: 880, w: 145, h: 160 } }]);
+});
 
 async function sendPage(bytes: number[], ...responses: (Response | Error)[]) {
   let calls = 0;
@@ -403,7 +449,7 @@ it("uses the third response after two throws spaced 1.5s apart", async () => {
     expect(request).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);
     const { page, details } = await pending;
-    expect(request.mock.calls.map(call => call.slice(2))).toEqual([[1600, 0.85], [1600, 0.85], [1000, 0.8]]);
+    expect(request.mock.calls.map(call => call.slice(2, 4))).toEqual([[1600, 0.85], [1600, 0.85], [1000, 0.8]]);
     expect(page.entries).toMatchObject([{ translatedText: match.zh }]);
     expect(details).toMatchObject({ attempts: 3, parseError: null, attemptErrors: [
       { name: "TypeError", message: "offline" }, { name: "TimeoutError", message: "late" }

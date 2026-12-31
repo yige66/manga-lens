@@ -104,6 +104,13 @@ function drawPixels(source: HTMLImageElement | ImageBitmap, width: number, heigh
     const offset = (y * pixels.width + x) * 4;
     if (pixels.data[offset] >= 250 && pixels.data[offset + 1] >= 250 && pixels.data[offset + 2] >= 250) bright++;
   }
-  if (bright / 64 >= 0.995) throw new Error("IMAGE_BLANK");
+  // A tiny caption can fall between all 64 samples. Confirm before discarding it.
+  if (bright === 64) {
+    let white = true;
+    for (let i = 0; i < pixels.data.length; i += 4) {
+      if (pixels.data[i] < 250 || pixels.data[i + 1] < 250 || pixels.data[i + 2] < 250) { white = false; break; }
+    }
+    if (white) throw new Error("IMAGE_BLANK");
+  }
   return pixels;
 }

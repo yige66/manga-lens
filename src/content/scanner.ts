@@ -28,6 +28,7 @@ export class ImageScanner {
   private readonly pendingLoads = new WeakSet<HTMLImageElement>();
   private raf = 0;
   private started = false;
+  private nextPageIndex = 0;
   private loadHandler = (event: Event) => {
     if ((event.target as Element | null)?.tagName === "IMG") this.scan();
   };
@@ -51,7 +52,7 @@ export class ImageScanner {
     this.win.addEventListener("resize", this.viewportHandler, { passive: true });
     this.win.visualViewport?.addEventListener("resize", this.viewportHandler, { passive: true });
     this.mutation = new MutationObserver(() => this.scheduleScan());
-    this.mutation.observe(this.doc.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["src"] });
+    this.mutation.observe(this.doc.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["src", "srcset", "sizes"] });
     this.resize = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => this.scheduleScan()) : undefined;
     // Register all images that are already loaded before relying on animation-frame scheduling.
     this.scan();
@@ -100,27 +101,27 @@ export class ImageScanner {
     }
     const seen = new Set<HTMLImageElement>();
     const registeredKeys = new Set<string>();
-    images.forEach((image, index) => {
+    images.forEach((image) => {
       this.watchForImageLoad(image);
       const result = this.evaluate(image);
       if (!result.ok) { this.skipped.push({ image, reason: result.reason }); return; }
       const key = this.registrationKey(image);
+      if (registeredKeys.has(key)) return;
       registeredKeys.add(key);
       const previous = this.entries.get(image);
-      if (previous) {
-        refreshEntry(previous, this.settings);
-        seen.add(image);
-        this.resize?.observe(image);
-        return;
+      if (!previous || refreshEntry(previous, this.settings)) {
+        delete image.dataset.mlRecognized;
+        this.entries.set(image, createImageEntry(image, this.settings, undefined, this.nextPageIndex++));
       }
-      const duplicate = [...this.entries.values()].find((entry) => this.registrationKey(entry.element) === key);
-      if (duplicate) return;
-      this.entries.set(image, createImageEntry(image, this.settings, undefined, index));
       seen.add(image);
       this.resize?.observe(image);
     });
     for (const [image, entry] of this.entries) {
-      if (!seen.has(image) || !image.isConnected) markEntryStale(entry, "Image left the document");
+      if (!seen.has(image) || !image.isConnected) {
+        markEntryStale(entry, "Image left the document");
+        this.entries.delete(image);
+        this.resize?.unobserve(image);
+      }
     }
     this.scannerMissed = images.filter((image) => {
       if (!this.isLoaded(image)) return true;

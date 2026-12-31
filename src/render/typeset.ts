@@ -26,6 +26,10 @@ export function readableFontRange(box: Rect, text: string, sourceText = "", page
 }
 export interface TypesetOptions {
   orientation?: "h" | "v";
+  /** Preserve the column direction of a confirmed tall sound effect. */
+  keepVertical?: boolean;
+  /** A final repeated exclamation can occupy its own row in a tall caption. */
+  emphasisRow?: boolean;
   align?: "left" | "center" | "right";
   maxFontSize?: number;
   minFontSize?: number;
@@ -85,7 +89,7 @@ export function validateGlyphLayout(typeset: TypesetResult, box: Rect): GlyphLay
  * report overflow so callers may retry in a larger bubble without losing text. */
 export function fitText(text: string, box: Rect, measure: MeasureText, options: TypesetOptions = {}): TypesetResult {
   const requested = options.orientation ?? options.style?.orientation ?? "h";
-  const orientation = shouldPreferHorizontalNarrow(text, box, requested) ? "h" : requested;
+  const orientation = !options.keepVertical && shouldPreferHorizontalNarrow(text, box, requested) ? "h" : requested;
   const minFontSize = Math.max(6, Math.floor(options.minFontSize ?? 6));
   const maxFontSize = Math.max(minFontSize, Math.floor(Math.min(box.h * 0.85, box.w, options.maxFontSize ?? options.style?.fontSize ?? 26)));
   const ratio = Math.max(1.1, Math.min(1.25, options.lineHeight ?? options.style?.lineHeight ?? 1.18));
@@ -95,10 +99,16 @@ export function fitText(text: string, box: Rect, measure: MeasureText, options: 
 
   const normalized = text.replace(/[\r\n]+/g, "").trim();
   const preferred = (options.preferredLines ?? text.split(/\r?\n/)).map(line => line.trim()).filter(Boolean);
+  // Keep short quoted names and moves intact. Like glossary terms, these
+  // remain breakable if even the smallest readable size cannot hold them.
   const terms = options.terms?.filter(term => term.length > 1 && normalized.includes(term)) ?? [];
+  terms.push(...(normalized.match(/[“‘「『《][\p{Script=Han}]{1,4}[”’」』》]/gu) ?? []));
+  if (normalized.includes("——")) terms.push("——");
   const target = options.preserveLineCount ? options.lineCount ?? preferred.length : Infinity;
   const align = options.align ?? options.style?.align ?? "center";
   const chars = Array.from(normalized);
+  const emphasis = options.emphasisRow ? normalized.match(/[!?！？]{2,}$/u)?.[0] : undefined;
+  const emphasisAt = emphasis ? chars.length - emphasis.length : -1;
   const interiors = termInteriors(normalized, chars, terms);
   const splitsTerm = (lines: string[]) => {
     if (!interiors.size) return false;
@@ -141,10 +151,10 @@ export function fitText(text: string, box: Rect, measure: MeasureText, options: 
     // Hints win a tie, but should not force an orphan, a split number or
     // six short lines when a natural layout fits at the very same size.
     if (!candidates.length || !options.preserveLineCount) {
-      const lines = wrapBalanced(chars, breaks, inner.w, width, { interiors, endSpace });
+      const lines = wrapBalanced(chars, breaks, inner.w, width, { interiors, endSpace, emphasisAt });
       candidates.push(lines);
       if (lines.length > Math.min(capacity, 5) && capacity > 0) {
-        candidates.push(wrapBalanced(chars, breaks, inner.w, width, { compact: true, interiors, endSpace }));
+        candidates.push(wrapBalanced(chars, breaks, inner.w, width, { compact: true, interiors, endSpace, emphasisAt }));
       }
     }
     let reachedLimit = false;
@@ -174,7 +184,10 @@ export function fitText(text: string, box: Rect, measure: MeasureText, options: 
         if (!index && /^\p{Script=Han}[…！？]+$/u.test(line)) return false;
         return /^\p{Script=Han}\p{P}+$/u.test(line) || (index > 0 && isCjkParticle(line[0]) && isLineStartForbidden(line[1]));
       });
-      const orphan = lines.length > 1 && lines.some(line => Array.from(line).length === 1);
+      const orphan = lines.length > 1 && lines.some(line => Array.from(line).length === 1 || /^—+$/u.test(line));
+      // This pass competes against an already valid but very small layout.
+      // Prefer legibility once names, numbers and quoted words are intact.
+      if (options.emphasisRow && !orphan && !splitTerm && !splitNumber && lines.at(-1) === emphasis) return result;
       // Compare word boundaries across sizes as well as within a single size.
       // Whitespace may be trimmed at Latin line breaks, so only compare an
       // exact reconstruction with the source offsets.
@@ -193,14 +206,16 @@ export function fitText(text: string, box: Rect, measure: MeasureText, options: 
         // reflow than an ordinary word split, without shrinking indefinitely.
         const shortReply = wordSplits > 0 && chars.length <= 5 && isLineStartForbidden(chars.at(-1));
         const shortPhrase = splitTerm || (wordSplits > 0 && chars.length <= 10);
-        const scale = stranded ? 0.7 : shortReply ? 0.75 : shortPhrase ? 0.8 : 0.85;
+        const scale = splitTerm ? 0.6 : stranded ? 0.7 : shortReply ? 0.75 : shortPhrase ? 0.8 : 0.85;
         reviewFloor = Math.max(minFontSize, Math.floor(size * scale));
       }
       if (penalty < bestPenalty) {
         bestPenalty = penalty;
         fallback = result;
       }
-      if ((bestPenalty < 8 || (splitTerm && bestPenalty < 32)) && size <= reviewFloor) reachedLimit = true;
+      // Never stop on a split glossary term: a smaller candidate can still
+      // fit the whole phrase, even when the first fit was several rows taller.
+      if (bestPenalty < 8 && size <= reviewFloor) reachedLimit = true;
     }
     if (reachedLimit && fallback) return fallback;
   }
@@ -282,6 +297,10 @@ export function fitVisionText(text: string, box: Rect, measure: MeasureText, pag
   const normalized = text.replace(/[\r\n]+/g, "");
   const range = readableFontRange(box, normalized, "", pageWidth);
   const result = fitText(normalized, box, measure, { ...range, terms });
+  if (box.h >= 2 * box.w && /[”’」』》][!?！？]{2,}$/u.test(normalized) && result.measuredHeight < box.h * 0.7) {
+    const stacked = fitText(normalized, box, measure, { ...range, terms, emphasisRow: true });
+    if (!stacked.overflow && stacked.fontSize >= result.fontSize * 1.15) return stacked;
+  }
   const floor = Math.max(7, Math.round(pageWidth * 0.007));
   if (!result.overflow || range.minFontSize <= floor) return result;
   return fitText(normalized, box, measure, { minFontSize: floor, maxFontSize: range.minFontSize - 1, terms });
@@ -318,7 +337,8 @@ function isLineStartForbidden(char: string | undefined): boolean {
  * estimate candidates cheaply. fitText remeasures complete lines for kerning.
  * If natural breaks exceed the box height, prefer fewer lines over intact words. */
 function wrapBalanced(chars: string[], breaks: Set<number>, maxWidth: number, width: (value: string) => number,
-  { compact, interiors, endSpace, trim = true }: {
+  { compact, interiors, endSpace, trim = true, emphasisAt = -1 }: {
+    emphasisAt?: number;
     compact?: boolean; interiors?: Set<number>; endSpace?: (value: string) => number; trim?: boolean
   }): string[] {
   if (!chars.length) return [""];
@@ -330,14 +350,24 @@ function wrapBalanced(chars: string[], breaks: Set<number>, maxWidth: number, wi
   for (let start = chars.length - 1; start >= 0; start--) {
     let used = 0;
     for (let end = start + 1; end <= chars.length; end++) {
-      used += width(chars[end - 1]);
-      const visible = used - (endSpace?.(chars[end - 1]) ?? 0);
-      if (visible > maxWidth && end > start + 1) break;
-      if (isLineStartForbidden(chars[end]) || (end < chars.length && openingMark.test(chars[end - 1]))) continue;
+      // Repeated emphatic punctuation can be set more tightly on canvas.
+      // Measure the pair as a unit, including its true right bearing.
+      const last = chars[end - 1];
+      const pair = end > start + 1 && /[！？]/u.test(last) && /[！？]/u.test(chars[end - 2]);
+      const prior = pair && endSpace ? (end > start + 2 && /[！？]/u.test(chars[end - 3]) ? chars[end - 3] : "") + chars[end - 2] : "";
+      const suffix = prior + last;
+      used += prior ? width(suffix) - width(prior) : width(last);
+      const visible = used - (endSpace?.(suffix) ?? 0);
+      if (visible > maxWidth && end > start + 1) {
+        if (!pair && /[！？]/u.test(last) && /[！？]/u.test(chars[end])) continue;
+        break;
+      }
+      if ((end !== emphasisAt && isLineStartForbidden(chars[end])) || (end < chars.length && openingMark.test(chars[end - 1]))) continue;
       const raggedness = (1 - visible / Math.max(1, maxWidth)) ** 2;
       const split = interiors?.has(end) ? 24 : breaks.has(end) ? 0 : 4;
       const shortTail = end === chars.length && start + 1 === tail;
-      const orphan = end === start + 1 ? 16 : shortTail ? 9 : 0;
+      const detachedDash = end === start + 2 && chars[start] === "—" && last === "—";
+      const orphan = end === start + 1 || detachedDash ? 16 : shortTail ? 9 : 0;
       const cost = costs[end] + (compact ? 100 : 2) + raggedness + split + orphan;
       if (cost <= costs[start]) {
         costs[start] = cost;

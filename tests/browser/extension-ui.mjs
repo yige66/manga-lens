@@ -1,6 +1,8 @@
 // Run after npm run build. Set CHROMIUM_PATH for a non-default Playwright Chromium.
 // Uses an isolated extension profile and an intercepted reader. No external service is needed.
 import { strict as assert } from "node:assert";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { resolve } from "node:path";
 import { chromium } from "playwright-core";
@@ -140,11 +142,11 @@ async function checkEditors(page, worker, width) {
   assert.equal(await page.inputValue("#glossary"), "Moon=月\nStar=星");
 }
 
-/** A text-free scan completes with zero coverage. A blank image that could
- * still be loading fails before detection and must remain retryable. */
+/** Use real rasterized text and the packaged recognizer, including recycled
+ * readers where a previously translatable page becomes empty. */
 async function checkImageFeedback(worker) {
   await worker.evaluate(() => chrome.storage.local.set({
-    enabled: true, autoTranslate: false, pageVisionFallback: false
+    enabled: true, autoTranslate: false, pageVisionFallback: false, debug: true
   }));
   const reader = await context.newPage();
   await reader.setViewportSize({ width: 360, height: 600 });
@@ -157,10 +159,41 @@ async function checkImageFeedback(worker) {
       return route.fulfill({ contentType: "image/png", body: PNG.sync.write(page) });
     }
     if (path !== "/paper" && path !== "/blank") return route.fulfill({ status: 404 });
-    return route.fulfill({ contentType: "text/html", body: `<!doctype html><body style="margin:0;--target:5px"><img src="${path}.png"></body>` });
+    return route.fulfill({ contentType: "text/html", body: `<!doctype html><body style="margin:0;--target:5px"><img src="${path}.png">
+      <script>window.showText = text => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 360; canvas.height = 600;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, 360, 600);
+        ctx.fillStyle = "#111"; ctx.font = "bold 32px Arial"; ctx.fillText(text, 25, 150);
+        document.images[0].src = canvas.toDataURL();
+      };</script>` });
   });
   const button = reader.locator(".translate-button");
   await reader.goto("http://127.0.0.1/paper");
+  for (const kind of ["bridge", "openai"]) {
+    await worker.evaluate(provider => chrome.storage.local.set({ provider }), kind);
+    await reader.reload();
+    await reader.waitForSelector('img[data-ml-recognized="0"]');
+    assert.equal(await button.count(), 0);
+    await reader.evaluate(() => window.showText("QZXVJQ ||| ???"));
+    await reader.waitForFunction(() => document.images[0].currentSrc.startsWith("data:") &&
+      !document.images[0].hasAttribute("data-ml-recognized"));
+    await reader.waitForSelector('img[data-ml-recognized="0"]', { timeout: 30000 });
+    assert.equal(await button.count(), 0);
+    await reader.evaluate(() => window.showText("WAIT FOR ME!"));
+    await button.waitFor({ timeout: 20000 });
+    await reader.screenshot({ path: resolve(run, `${kind}-button.png`) });
+    await reader.evaluate(() => { document.body.style.height = "1600px"; window.scrollTo(0,800); });
+    await button.waitFor({ state: "hidden" });
+    await reader.evaluate(() => { window.scrollTo(0,0); document.body.style.height = ""; });
+    await button.waitFor();
+    if (kind === "bridge") {
+      await reader.evaluate(() => { document.images[0].src = "/blank.png"; });
+      await reader.waitForSelector('img[data-ml-recognized="0"]');
+      assert.equal(await button.count(), 0);
+    }
+  }
   await reader.emulateMedia({ reducedMotion: "reduce", forcedColors: "active" });
   assert(await button.evaluate(el => el.getRootNode() instanceof ShadowRoot && el.offsetHeight >= 44 &&
     el.offsetWidth >= 44 && getComputedStyle(el).transitionDuration === "0s"));
@@ -194,18 +227,91 @@ async function checkImageFeedback(worker) {
   await reader.mouse.click(8, 400);
   assert(await card.isHidden() && await button.isVisible());
   await reader.emulateMedia({ forcedColors: "none" });
-  await button.click();
-  await reader.waitForFunction(() => document.images[0].dataset.mlCoverage);
-  assert.equal(await reader.evaluate(() => JSON.parse(document.images[0].dataset.mlCoverage).translated), 0);
-  assert.equal(await button.innerText(), "无译文");
-  assert(await button.isDisabled());
-  assert.match(await button.getAttribute("aria-label"), /保留原图/);
   await reader.goto("http://127.0.0.1/blank");
-  await button.click();
-  await reader.getByRole("button", { name: /翻译失败/ }).waitFor();
-  assert.equal(await button.innerText(), "重试");
-  assert(await button.isEnabled());
+  await reader.waitForSelector('img[data-ml-recognized="0"]');
+  assert.equal(await button.count(), 0);
   await reader.close();
+}
+
+/** Run both real adapters against an isolated HTTP fixture. Deliberately
+ * omit the second balloon, then exercise both repair and terminal failure. */
+async function checkRepairs(worker) {
+  let mode = "blank";
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(405); res.end(); return; }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    const compatible = req.url === "/chat/completions";
+    const args = compatible ? JSON.parse(body.messages[1].content[0].text) : body;
+    const blocks = args.blocks;
+    calls.push({ kind: compatible ? "openai" : "bridge", ids: blocks?.map(b => b.id), context: args.pageContext });
+    const reply = blocks ? { entries: mode === "repair" ? [{ id: blocks[0].id, src: "RUN AWAY!", zh: "快逃！" }] : [] }
+      : { lines: [{ kind: "dialogue", en: "WAIT FOR ME!", zh: "等等我！", box: [55, 170, 520, 60] }] };
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(compatible ? { choices: [{ message: { content: JSON.stringify(reply) } }] } : reply));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    for (const kind of ["bridge", "openai"]) {
+      await worker.evaluate(({kind,baseUrl}) => chrome.storage.local.set({
+        enabled: true, autoTranslate: true, debug: true, pageVisionFallback: true, targetLang: "zh-CN",
+        provider: kind, openaiBaseUrl: baseUrl, bridgeUrl: baseUrl, openaiApiKey: "local-test-only",
+        providerConfig: { kind, id: kind, baseUrl, model: "local-test", batchSize: 1, concurrency: 1,
+          enabled: true, timeoutMs: 5000, maxTextLength: 12000 }
+      }), {kind,baseUrl});
+      for (mode of ["blank", "garbage", "repair", "fail"]) {
+        calls.length = 0;
+        const reader = await context.newPage();
+        await reader.setViewportSize({ width: 480, height: 640 });
+        await reader.route("http://127.0.0.1/**", route => route.fulfill({ contentType: "text/html", body: `<!doctype html>
+          <body style="margin:0"><img><script>
+            const canvas=document.createElement("canvas");canvas.width=480;canvas.height=600;
+            const c=canvas.getContext("2d");c.fillStyle="white";c.fillRect(0,0,480,600);
+            c.fillStyle="#111";c.font="bold 32px Arial";
+            const mode=${JSON.stringify(mode)};
+            if(mode==="garbage") c.fillText("QZXVJQ ||| ???",25,130);
+            if(mode==="repair"||mode==="fail"){
+              c.fillText("WAIT FOR ME!",25,130);
+              c.fillText("RUN AWAY!",mode==="repair"?210:195,440);
+            }
+            document.images[0].src=canvas.toDataURL();
+          </script>` }));
+        try {
+          await reader.goto(`http://127.0.0.1/${kind}/${mode}`);
+          await reader.waitForSelector("img[data-ml-recognized]", { timeout: 30000 });
+          if (mode === "blank" || mode === "garbage") {
+            assert.equal(await reader.locator("img").getAttribute("data-ml-recognized"), "0");
+            assert.equal(await reader.locator(".translate-button").count(), 0);
+            assert.equal(calls.length, 0);
+            continue;
+          }
+          await reader.waitForFunction(() => ["ready","failed"].includes(window.__mangaLens?.metrics().pages[0]?.phase),
+            undefined, { timeout: 30000 });
+          const state = await reader.evaluate(() => window.__mangaLens.metrics().pages[0]);
+          const report = JSON.parse(await reader.locator("img").getAttribute("data-ml-coverage"));
+          assert.equal(state.phase, mode === "repair" ? "ready" : "failed", JSON.stringify({calls, errors: state.errors}));
+          assert.equal(calls[0].ids, undefined);
+          assert(calls.length >= 2 && calls.every(c => c.kind === kind));
+          assert(calls.slice(1).every(c => c.ids?.length === 1 && c.ids[0] === calls[1].ids[0]),
+            JSON.stringify({ kind, mode, calls, phase: state.phase, errors: state.errors }));
+          assert.match(calls[1].context, /WAIT FOR ME/i);
+          if (mode === "repair") {
+            assert.equal(report.recognized, 2);
+            assert.equal(report.paired, 2);
+            assert.deepEqual(report.missing, []);
+            assert.deepEqual(state.entries.map(e => e.translatedText).sort(), ["等等我！", "快逃！"].sort());
+          } else {
+            assert(report.missing.length > 0);
+            assert.equal(await reader.locator("canvas.manga-layer:visible").count(), 0);
+          }
+        } finally { await reader.close(); }
+      }
+    }
+  } finally { server.close(); }
 }
 
 try {
@@ -266,8 +372,7 @@ try {
       await page.evaluate(() => document.fonts.ready);
       assert.equal(await page.inputValue("#provider"), kind);
       const hint = await page.innerText("label[for=pageVisionFallback]");
-      assert.match(hint, kind === "openai" ? /整页图片.*费用/ : /仅.*OpenAI.*生效/);
-      if (kind === "bridge") assert(!hint.includes("发送"));
+      assert.match(hint, kind === "openai" ? /整页图片.*费用/ : /本地服务.*整页图片.*额度/);
       stops += await checkKeyboard(page);
     }
   }
@@ -312,6 +417,7 @@ try {
   await page.emulateMedia({ forcedColors: "none", reducedMotion: "reduce" });
   await checkEditors(page, worker, 1280);
   await checkImageFeedback(worker);
+  await checkRepairs(worker);
   assert.deepEqual(errors, []);
   console.log(sizes.length * 2, "layouts,", stops, "Tab stops, languages, glossary dialog, shortcut, error, motion, contrast, selection and image feedback verified.", run);
 } finally {

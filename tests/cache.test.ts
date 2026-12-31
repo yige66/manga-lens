@@ -66,7 +66,7 @@ describe("translation cache and idempotency", () => {
     expect(parsed.entries.map((entry) => entry.blockId)).toEqual([1]);
     expect(filtered.result.entries.map((entry) => entry.blockId)).toEqual([0]);
     expect(filtered.placeholderBlocks).toEqual([1]);
-    expect(filtered.result.skippedBlocks).toEqual([1]);
+    expect(filtered.result.uncoveredBlocks).toEqual([1]);
   });
 
   it("returns a cached result for the same page/source/generation and avoids a second provider call", async () => {
@@ -93,6 +93,27 @@ describe("translation cache and idempotency", () => {
     expect(calls).toBe(2);
   });
 
+  it("does not let a partially translated sheet or a stale unpaired entry suppress a fresh request", async () => {
+    const cache = new SeededCache();
+    const request = makeRequest();
+    const sheet = { ...request, blocks: [request.blocks[0], { ...request.blocks[0], id: 8 }] };
+    let calls = 0;
+    const service = new TranslationService({ cache, providers: { bridge: { translateImage: async input => {
+      calls++;
+      return normalizeProviderPayload({ entries: [{ id: 0, src: "Hello", zh: "你好" },
+        ...(calls > 1 ? [{ id: 8, src: "Squeak", zh: "吱" }] : [])] }, input);
+    } } } });
+    expect((await service.translate(sheet)).uncoveredBlocks).toEqual([8]);
+    expect((await service.translate(sheet)).entries.map(item => item.blockId)).toEqual([0, 8]);
+    expect((await service.translate(sheet)).cached).toBe(true);
+    expect(calls).toBe(2);
+    const stale = validResult(request);
+    stale.entries[0].sourceText = "";
+    cache.get = async () => stale;
+    expect((await service.translate(request)).cached).toBe(false);
+    expect(cache.deletes).toBe(1);
+  });
+
   it("does not cache a response whose entries all have unknown block ids", async () => {
     const cache = new MemoryTranslationCache();
     let calls = 0;
@@ -114,7 +135,7 @@ describe("translation cache and idempotency", () => {
     const service = new TranslationService({ cache, providers: { bridge: { translateImage: async (request) => {
       calls += 1;
       const response = validResult(request);
-      response.entries[0].translatedText = `translation-${calls}`;
+      response.entries[0].translatedText = `译文-${calls}`;
       return response;
     } } } });
     const request = makeRequest("bridge");
@@ -125,7 +146,7 @@ describe("translation cache and idempotency", () => {
     expect(backfill.usage?.cacheHit).toBe(false);
     expect(cached.cached).toBe(true);
     expect(cached.usage?.cacheHit).toBe(true);
-    expect(cached.entries[0].translatedText).toBe("translation-2");
+    expect(cached.entries[0].translatedText).toBe("译文-2");
     expect(calls).toBe(2);
   });
 

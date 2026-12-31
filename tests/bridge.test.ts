@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdirSync } from "node:fs";
-import { createServer } from "node:http";
+import { BridgeProvider } from "../src/providers/bridge.js";
 import { once } from "node:events";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { makeRequest } from "./helpers/provider.js";
@@ -35,6 +35,38 @@ async function post(payload: unknown): Promise<{ status: number; body: any }> {
 }
 
 describe("local bridge", () => {
+  it("translates a whole page with the same language, glossary and normalized boxes", async () => {
+    const { image, glossary } = makeRequest("bridge");
+    const response = await fetch(`${baseUrl}/page-vision`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dataUrl: image.dataUrl, sourceLang: "auto", targetLang: "ja", glossary }) });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ lines: [{ en: "Hello", zh: "こんにちは", box: [715, 512, 88, 117] }] });
+    const provider = new BridgeProvider({ kind: "bridge", id: "test", baseUrl, batchSize: 1, concurrency: 1,
+      maxTextLength: 12000, timeoutMs: 5000, enabled: true });
+    const result = await provider.pageVision(image.dataUrl, glossary, "ja");
+    expect(result).toMatchObject({ status: 200, content: { lines: [{ en: "Hello", zh: "こんにちは", box: [715, 512, 88, 117] }] } });
+  });
+
+  it("rejects invalid page images and malformed dictionaries before invoking the model", async () => {
+    const { image } = makeRequest();
+    for (const payload of [{ dataUrl: "https://example.test/page.png" }, { dataUrl: image.dataUrl, glossary: [null] },
+      { dataUrl: image.dataUrl, sourceLang: {} }, { dataUrl: "data:image/png;base64,!!" }]) {
+      const response = await fetch(`${baseUrl}/page-vision`, { method: "POST", body: JSON.stringify(payload) });
+      expect(response.status).toBe(400);
+      expect((await response.json()).error.code).toBe("SCHEMA_INVALID");
+    }
+  });
+
+  it("forwards a transcribed but untranslated cell for repair through the HTTP adapter", async () => {
+    const request = makeRequest("bridge");
+    const provider = new BridgeProvider({ kind: "bridge", id: "test", baseUrl, batchSize: 1, concurrency: 1,
+      maxTextLength: 12000, timeoutMs: 5000, enabled: true });
+    const result = await provider.translateImage({ ...request, blocks: [{ ...request.blocks[0], sourceText: "WAIT!" }] });
+    expect(result.uncoveredBlocks).toEqual([0]);
+    expect(result.skippedSources).toEqual({ 0: "WAIT!" });
+    expect(result.entries).toEqual([]);
+  });
+
   it("translates text without an image and rejects invalid selections", async () => {
     const translate = (text: string) => fetch(`${baseUrl}/translate-text`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text })
@@ -50,6 +82,11 @@ describe("local bridge", () => {
     expect(response.body).toMatchObject({ version: "1", pageId: "page-1", provider: "bridge", cached: false });
     expect(response.body.entries[0]).toMatchObject({ blockId: 0, translatedText: "你好" });
     expect(response.body.warning).toContain("invalid-provider-id:99");
+  });
+
+  it("rejects an oversized repair transcript before model invocation", async () => {
+    const response = await post({ ...makeRequest("bridge"), pageContext: "a".repeat(4097) });
+    expect(response.status).toBe(400);
   });
 
   it("passes the chosen language and the options glossary to the local model for images and selections", async () => {

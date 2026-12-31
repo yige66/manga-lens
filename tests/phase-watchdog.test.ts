@@ -157,7 +157,7 @@ describe("independent phase watchdog", () => {
     }
   });
 
-  it("preserves translated entries when the translation deadline is breached", () => {
+  it("keeps diagnostics but never reports unpainted entries as ready on a deadline", () => {
     const current = entry("translating");
     current.state.entries = [{ blockId: 1 } as never];
     current.state.translationStartedAt = 0;
@@ -166,9 +166,9 @@ describe("independent phase watchdog", () => {
 
     scanPhaseWatchdogs([current], 3_001);
 
-    expect(current.phase).toBe("ready");
-    expect(current.state.phase).toBe("ready");
-    expect(current.state.warning).toContain("partial-coverage-timeout");
+    expect(current.phase).toBe("failed");
+    expect(current.state.phase).toBe("failed");
+    expect(current.state.showingTranslation).toBe(false);
     expect(current.state.entries).toHaveLength(1);
   });
 

@@ -11,11 +11,17 @@
     "devDependencies": {
         "@fontsource/noto-sans-sc": "^5.3.1",
         "@fontsource/noto-serif-sc": "^5.3.1",
+        "@tesseract.js-data/chi_sim": "1.0.0",
+        "@tesseract.js-data/eng": "1.0.0",
+        "@tesseract.js-data/jpn": "1.0.0",
+        "@tesseract.js-data/jpn_vert": "1.0.0",
+        "@tesseract.js-data/kor": "1.0.0",
         "@types/chrome": "^0.0.287",
         "@types/node": "^22.10.2",
         "esbuild": "^0.24.2",
         "playwright-core": "^1.65.2",
         "pngjs": "^7.0.0",
+        "tesseract.js-core": "6.1.2",
         "typescript": "^5.7.3",
         "vitest": "^2.1.8"
     }

@@ -37,12 +37,6 @@ beforeAll(async () => {
       requestedModels.push(String(parsed.model));
       expect(parsed.model).toBe(mode === "rate" && calls > 1 ? OPENAI_MODEL_FALLBACK : "mock-model");
       expect(parsed.messages).toHaveLength(2);
-      expect(parsed.messages?.[0]?.content).toContain("location/name signs as a whole");
-      expect(parsed.messages?.[0]?.content).toContain("Use the provided glossary mappings verbatim; never transliterate names when a glossary entry exists.");
-      expect(parsed.messages?.[0]?.content).toContain("12 years running as 连续12年");
-      expect(parsed.messages?.[0]?.content).toContain("now then as 那么");
-      expect(parsed.messages?.[0]?.content).toMatch(/illegible|unreadable|cannot read/i);
-      expect(parsed.messages?.[0]?.content).toMatch(/empty string/i);
       expect(parsed.response_format).toEqual({ type: "json_object" });
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ entries: [{ id: 0, src: "Hello", zh: "你好" }] }) } }] }));
@@ -59,6 +53,30 @@ function provider(timeoutMs = 250): OpenAIProvider {
 }
 
 describe("OpenAI provider", () => {
+  it("asks for complete region assignments, including uncertain cells, without guessing partial words on retries", async () => {
+    const prompts: string[] = [];
+    const provider = new OpenAIProvider({ kind: "openai", id: "mock", baseUrl, model: "test", batchSize: 1,
+      concurrency: 1, maxTextLength: 12000, timeoutMs: 500, enabled: true }, {
+      getApiKey: async () => "fixture",
+      fetchImpl: async (_, init) => {
+        const [system, user] = JSON.parse(String(init?.body)).messages;
+        prompts.push(system.content);
+        expect(JSON.parse(user.content[0].text)).toMatchObject({ targetLang: "zh-CN", glossary: [{ from: "Akira", to: "晶" }] });
+        expect(JSON.parse(user.content[0].text).pageContext).toBe("The next move is yours.");
+        return Response.json({ entries: [{ id: 0, src: "Hello", zh: "你好" }] });
+      }
+    });
+    for (const flags of [{}, { singleBlockRetry: true }, { attempt: 2 }]) {
+      await provider.translateImage({ ...makeRequest("openai"), pageContext: "The next move is yours.", ...flags });
+    }
+    for (const prompt of prompts) {
+      expect(prompt).toMatch(/glossary/i);
+      expect(prompt).toMatch(/uncoveredBlocks/);
+      expect(prompt).toMatch(/sound effect/i);
+      expect(prompt).toMatch(/honorific/i);
+      expect(prompt).not.toMatch(/infer partial words|any visible letter/i);
+    }
+  });
   it("exports the gpt-6.2-sol default model", () => {
     expect(DEFAULT_OPENAI_MODEL).toBe("gpt-6.2-sol");
   });

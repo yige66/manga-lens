@@ -1,5 +1,7 @@
 ﻿import type { PageState, ScannerSettings, SourceIdentity } from "../shared/contracts.js";
 
+import type { RecognizedRegion } from "../detect/recognition.js";
+
 export type ProcessingPhase = Extract<PageState["phase"], "detecting" | "translating" | "rendering">;
 
 export interface PhaseWatchdogState {
@@ -19,6 +21,11 @@ export interface ImageEntry {
   phase: PageState["phase"];
   settings: ScannerSettings;
   state: PageState;
+  /** Undefined until local recognition finishes; [] is a confirmed negative. */
+  recognized?: RecognizedRegion[];
+  recognitionFailures?: number;
+  retryRecognitionAt?: number;
+  pageRequest?: AbortController;
   /** Final coverage count for the image button. Unset while awaiting a result. */
   renderedTranslations?: number;
   phaseWatchdog?: PhaseWatchdogState;
@@ -72,6 +79,7 @@ export function createImageEntry(image: HTMLImageElement, settings: ScannerSetti
 }
 
 export function markEntryStale(entry: ImageEntry, reason = "Image source changed"): void {
+  entry.pageRequest?.abort();
   entry.phaseWatchdog = undefined;
   entry.generation += 1;
   entry.phase = "stale";
@@ -83,6 +91,7 @@ export function markEntryStale(entry: ImageEntry, reason = "Image source changed
 }
 
 export function resetEntryForRetry(entry: ImageEntry, reason = "STALE_ELEMENT: Image left the document"): void {
+  entry.pageRequest?.abort();
   entry.phaseWatchdog = undefined;
   entry.generation += 1;
   entry.phase = "idle";
@@ -101,6 +110,7 @@ function clearTranslationBudget(state: PageState): void {
 }
 
 export function markEntryFailed(entry: ImageEntry, reason: string): void {
+  entry.pageRequest?.abort();
   entry.phaseWatchdog = undefined;
   entry.generation += 1;
   entry.phase = "failed";

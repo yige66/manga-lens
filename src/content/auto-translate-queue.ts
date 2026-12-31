@@ -105,7 +105,8 @@ export class AutoTranslateQueue {
         entry.state.autoQueued = false;
         return;
       } catch (error) {
-        if (attempt === 2) {
+        // An exhausted local repair must not trigger another paid whole-page request.
+        if (attempt === 2 || (error instanceof Error && "retryable" in error && error.retryable === false)) {
           entry.state.autoQueued = false;
           entry.state.phase = "failed";
           if (typeof (entry as AutoTranslateQueueEntry & { phase?: string }).phase === "string") (entry as AutoTranslateQueueEntry & { phase?: string }).phase = "failed";
@@ -124,7 +125,6 @@ export class AutoTranslateQueue {
         }
         entry.state.autoQueued = true;
         entry.state.errors = entry.state.errors.filter((item) => item !== "auto-translate-failed");
-        void error;
       }
     }
   }

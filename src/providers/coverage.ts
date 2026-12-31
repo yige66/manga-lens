@@ -1,5 +1,18 @@
 import type { ProviderRequest, ProviderResult, SkippedBlockReason, TextBlock, TranslationEntry } from "../shared/contracts.js";
-import { isPunctuationOnlyTranslation } from "./response.js";
+import { isPlaceholderTranslation, isPunctuationOnlyTranslation } from "./response.js";
+
+/** A duplicate is ambiguous even when both records claim success. */
+function pairedIds(entries: TranslationEntry[]) {
+  const seen = new Set<number>(), valid = new Set<number>();
+  for (const item of entries) {
+    if (seen.has(item.blockId)) { valid.delete(item.blockId); continue; }
+    seen.add(item.blockId);
+    if (item.status === "translated" && !item.overflow && item.sourceText.trim() &&
+        item.translatedText.trim() && !isPunctuationOnlyTranslation(item.translatedText) &&
+        !isPlaceholderTranslation(item.translatedText)) valid.add(item.blockId);
+  }
+  return valid;
+}
 
 /** Count raw detector IDs and new vision regions once. Only final rendered text
  * earns credit, even if provider, retry and render each report the same block. */
@@ -15,13 +28,21 @@ export function summarizeCoverage(
     if (!reasons.has(blockId) || reasons.get(blockId) === "no-entry") reasons.set(blockId, reason);
   }
   const translated = new Set<number>();
+  // Identical render notifications may be replayed. Collapse them only for
+  // reporting: two records for the same ID still fail the output gate.
+  const unique = new Map(rendered.map(entry => [JSON.stringify([
+    entry.id, entry.blockId, entry.status, entry.sourceText, entry.translatedText,
+    entry.overflow, entry.textRect
+  ]), entry]));
+  const paired = pairedIds([...unique.values()]);
   for (const entry of rendered) {
     if (!active.has(entry.blockId)) continue;
     if (entry.status !== "translated") {
       if (!reasons.has(entry.blockId)) reasons.set(entry.blockId, "render-" + entry.status);
     } else if (!entry.translatedText.trim() || isPunctuationOnlyTranslation(entry.translatedText)) {
       reasons.set(entry.blockId, "empty-translation");
-    } else translated.add(entry.blockId);
+    } else if (paired.has(entry.blockId)) translated.add(entry.blockId);
+    else reasons.set(entry.blockId, entry.overflow ? "text-overflow" : "invalid-pair");
   }
   const skippedReasons: SkippedBlockReason[] = [];
   for (const [blockId, block] of candidates) {
@@ -137,8 +158,9 @@ export function selectBackfillDetails(
 
 export function planCoverage(blocks: TextBlock[], entries: TranslationEntry[], skippedBlocks: number[], uncoveredBlocks: number[] = []): CoveragePlan {
   const blockIds = new Set(blocks.map((block) => block.id));
-  const covered = new Set(entries.map((entry) => entry.blockId).filter((id) => blockIds.has(id)));
-  const skipped = uniqueKnown(skippedBlocks, blockIds).filter((id) => !covered.has(id));
+  const covered = new Set([...pairedIds(entries)].filter(id => blockIds.has(id)));
+  const confirmed = new Set(blocks.filter(block => block.sourceText.trim()).map(block => block.id));
+  const skipped = uniqueKnown(skippedBlocks, blockIds).filter(id => !covered.has(id) && !confirmed.has(id));
   const explicitUncovered = uniqueKnown(uncoveredBlocks, blockIds).filter((id) => !covered.has(id) && !skipped.includes(id));
   const derivedUncovered = blocks.map((block) => block.id).filter((id) => !covered.has(id) && !skipped.includes(id));
   const unresolvedSet = new Set([...explicitUncovered, ...derivedUncovered]);
@@ -238,14 +260,18 @@ function blockArea(block: TextBlock): number {
 export function mergeRetryResult(first: ProviderResult, retry: ProviderResult, plan: CoveragePlan): ProviderResult {
   const remapped = remapPlanResult(retry, plan);
   const remappedEntries = remapped.entries;
-  const entries = [...first.entries, ...remappedEntries].map((entry, id) => ({ ...entry, id }));
-  const covered = new Set(entries.map((entry) => entry.blockId));
-  const skipped = new Set([...first.skippedBlocks, ...remapped.skippedBlocks]);
+  const repaired = pairedIds(remappedEntries);
+  const entries = [...first.entries.filter(item => !repaired.has(item.blockId)), ...remappedEntries]
+    .map((entry, id) => ({ ...entry, id }));
+  const covered = pairedIds(entries);
+  const skipped = new Set([...first.skippedBlocks, ...remapped.skippedBlocks].filter(id => !covered.has(id)));
+  const skippedSources = { ...first.skippedSources, ...remapped.skippedSources };
+  for (const id of covered) delete skippedSources[id];
   const uncovered = [...new Set([
     ...first.uncoveredBlocks,
     ...plan.retryBlocks.map((block) => block.sourceId)
   ])].filter((id) => !covered.has(id) && !skipped.has(id));
-  return { ...first, entries, skippedBlocks: [...skipped].sort((a, b) => a - b), uncoveredBlocks: [...new Set(uncovered)].sort((a, b) => a - b), warning: [first.warning, remapped.warning].filter(Boolean).join("; ") || undefined, usage: retry.usage ?? first.usage };
+  return { ...first, entries, skippedSources, skippedBlocks: [...skipped].sort((a, b) => a - b), uncoveredBlocks: [...new Set(uncovered)].sort((a, b) => a - b), warning: [first.warning, remapped.warning].filter(Boolean).join("; ") || undefined, usage: retry.usage ?? first.usage };
 }
 
 export function requestForCoverage(request: ProviderRequest, plan: CoveragePlan, dataUrl: string): ProviderRequest {

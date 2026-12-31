@@ -3,7 +3,8 @@ import { blockInkMask, buildPageInkMask, canDrawAfterErase, clampPlateRect, draw
 import { fitText, fitVisionText, readableFontRange, shouldPreferHorizontalNarrow, validateGlyphLayout, type TypesetResult } from "../render/typeset.js";
 import { appendOrphanGroups, ensureTextRectInBlock, eraseRect, expandRect, groupTranslationEntries, unionRect, type TranslationGroup } from "../render/groups.js";
 import { chooseEraseResidualFallback, dedupeTranslationEntries, renderDuplicateIds } from "../render/dedupe.js";
-import { dialogueLayoutRect, enclosedDialogueRect, isCreditLine, isLikelySmallLabel, safePlateFill, whiteBubbleRect } from "../render/quality.js";
+import { dialogueLayoutRect, enclosedDialogueRect, isCreditLine, safePlateFill, whiteBubbleRect } from "../render/quality.js";
+import { insidePanel, locateLettering, partitionRegion, type LetteringRegion } from "../render/lettering-region.js";
 import { isPlaceholderTranslation } from "../providers/response.js";
 import type { ImageDataLike } from "../detect/detect.js";
 import type { EntryStyle, EraseStageTimings, Rect, RenderGroupDebug, RenderStageTimings, TextBlock, TranslationEntry } from "../shared/contracts.js";
@@ -66,6 +67,7 @@ interface DrawCommand {
   layoutRect: Rect;
   typeset: TypesetResult;
   style: EntryStyle;
+  widthScale?: number;
 }
 
 export interface LayerPositionStyles {
@@ -119,6 +121,64 @@ export function resolveBlockOrientation(blockRect: Rect, orientation: "h" | "v")
 }
 
 function rectArea(rect: Rect): number { return Math.max(0, rect.w) * Math.max(0, rect.h); }
+
+/** Tiny effect labels lose nearly half their height to a steep rotation.
+ * Keep the sign of the angle, allowing a heavier readable single line. */
+function tuneSmallEffect(style: EntryStyle, block: TextBlock, text: string, image: ImageDataLike) {
+  if (!style.slant || block.forcePlate !== false || block.rect.w <= block.rect.h ||
+      block.rect.h > Math.max(32, image.width * 0.032) || Array.from(text).length > 5) return;
+  const { x, y, w, h } = block.rect;
+  // Follow the middle of the word. Margins often include an unrelated
+  // contour (e.g. clothing) with the opposite slope to the lettering.
+  let n = 0, sx = 0, sy = 0, xx = 0, xy = 0;
+  for (let i = Math.ceil(x + w * 0.2); i < x + w * 0.8; i++) {
+    let count = 0, total = 0;
+    for (let j = Math.ceil(y); j < y + h; j++) {
+      const p = (j * image.width + i) * 4;
+      if (image.data[p] + image.data[p + 1] + image.data[p + 2] < 420) { total += j; count++; }
+    }
+    if (count < 2 || count > h * 0.8) continue;
+    const center = total / count;
+    n++; sx += i; sy += center; xx += i * i; xy += i * center;
+  }
+  const slope = (n * xy - sx * sy) / (n * xx - sx * sx);
+  if (n >= Math.max(6, w * 0.38) && Math.abs(slope) >= 0.12 && Math.abs(slope) <= 0.55)
+    style.slant = Math.sign(slope) * Math.abs(style.slant);
+  style.weight = 700;
+  style.slant = Math.max(-10, Math.min(10, style.slant));
+}
+
+/** The inscribed rectangle for a whole label is overly conservative for a
+ * single short line. Check the rotated ink plus keyline at its actual size. */
+function fitLabel(box: Rect, style: EntryStyle, fit: (bounds: Rect, limit?: number) => TypesetResult): TypesetResult {
+  const base = fit(letteringBounds(box, style));
+  if (!style.slant || style.orientation !== "h" || style.align !== "center" ||
+      box.w < box.h || box.h > 40 || base.lines.length > 1) return base;
+  const angle = Math.abs(style.slant) * Math.PI / 180;
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  const interior = letteringBounds(box, { ...style, slant: 0, outline: Math.max(2, style.outline) });
+  for (let size = Math.floor(interior.h * 0.85); size > base.fontSize; size--) {
+    const candidate = fit(interior, size);
+    if (candidate.overflow || candidate.lines.length !== 1) continue;
+    if (candidate.fontSize <= base.fontSize) break;
+    const { w, h } = candidate.textRect;
+    if (w * cos + h * sin <= interior.w && h * cos + w * sin <= interior.h) return candidate;
+    size = Math.min(size, candidate.fontSize);
+  }
+  return base;
+}
+
+/** Keep both the rotated text and its keyline inside the actual clip. */
+function letteringBounds(box: Rect, style: EntryStyle): Rect {
+  const angle = Math.abs(style.slant ?? 0) * Math.PI / 180;
+  const padding = style.outline > 1 || style.shadow || angle ? Math.ceil(style.outline / 2 + (style.shadow ?? 0) * 1.5) : 0;
+  const w = Math.max(0, box.w - 2 * padding), h = Math.max(0, box.h - 2 * padding);
+  if (!w || !h) return { ...box, w: 0, h: 0 };
+  if (!angle && !padding) return box;
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  const scale = Math.min(1, w / (w * cos + h * sin), h / (h * cos + w * sin));
+  return { x: box.x + (box.w - w * scale) / 2, y: box.y + (box.h - h * scale) / 2, w: w * scale, h: h * scale };
+}
 
 function isSkippedDuplicate(entry: TranslationEntry): boolean {
   return entry.status === "skipped" && !!entry.translatedText.trim() &&
@@ -275,6 +335,42 @@ function outlineOverlap(outline: Set<number>, width: number, text: Rect): number
   return count;
 }
 
+/** A hand or panel rule may curve in on one side of a tall caption.
+ * Reserve its actual inset independently of the opposite edge. */
+function captionBounds(available: Rect, box: Rect, outline: Set<number>, width: number): Rect {
+  const gap = Math.max(3, Math.ceil(box.w * 0.06));
+  let left = box.x + gap, right = box.x + box.w - gap;
+  for (const pixel of outline) {
+    const x = pixel % width, y = Math.floor(pixel / width);
+    if (y < box.y + box.h * 0.1 || y >= box.y + box.h * 0.9) continue;
+    if (x < box.x + box.w / 2) left = Math.max(left, x + gap);
+    else right = Math.min(right, x - gap);
+  }
+  return intersectRect(available, { ...available, x: left, w: Math.max(0, right - left) });
+}
+
+/** Touching bold letters may form one component per word. Confirm white
+ * paper and repeated rows of ink before erasing these dense captions. */
+function captionPaper(image: ImageDataLike, rect: Rect, outline: Set<number>): boolean {
+  if (whiteBubbleRect(image, rect, true)) return true;
+  let white = 0, dark = 0, total = 0, rows = 0, run = 0;
+  for (let y = rect.y; y < rect.y + rect.h; y++) {
+    let ink = 0;
+    for (let x = rect.x; x < rect.x + rect.w; x++) {
+      const i = y * image.width + x;
+      if (outline.has(i)) continue;
+      const p = i * 4, data = image.data;
+      if (Math.min(data[p], data[p + 1], data[p + 2]) >= 225) white++;
+      if (Math.max(data[p], data[p + 1], data[p + 2]) < 100) { dark++; ink++; }
+      total++;
+    }
+    run = ink > rect.w * 0.06 ? run + 1 : 0;
+    if (run === 4) rows++;
+  }
+  return total > 0 && (white >= total * 0.95 ||
+    (rows >= 2 && white >= total * 0.58 && dark >= total * 0.08 && white + dark >= total * 0.8));
+}
+
 /** A detector can return the end of a line separately from its parent sentence.
  * Limit the extra erase to that fragment and require a shared white background. */
 function coverSentenceFragment(
@@ -358,9 +454,7 @@ export function applyParentPlates(
 }
 
 function layoutCollision(left: Rect, right: Rect): boolean {
-  const overlap = overlapArea(left, right);
-  if (overlap <= 0) return false;
-  return overlap / Math.max(1, Math.min(rectArea(left), rectArea(right))) > 0.25;
+  return overlapArea(left, right) > 0;
 }
 
 function moveInsideBlock(rect: Rect, block: Rect, dx: number, dy: number): Rect {
@@ -384,6 +478,7 @@ function placementOffsets(): Array<[number, number]> {
 }
 
 function tryPlace<T extends TextRectPlacementCandidate>(candidate: T, occupied: Rect[]): T | undefined {
+  if (candidate.textRect.w > candidate.blockRect.w + 0.001 || candidate.textRect.h > candidate.blockRect.h + 0.001) return;
   const seen = new Set<string>();
   for (const [dx, dy] of placementOffsets()) {
     const textRect = moveInsideBlock(candidate.textRect, candidate.blockRect, dx, dy);
@@ -600,7 +695,23 @@ export class OverlayHost {
     const credits = [...creditRects, ...blocks.filter(block => creditIds.has(block.id)).map(block => block.rect)];
     const automaticRects = artRects.filter(rect => !creditRects.includes(rect));
     const protectedRects: Rect[] = [...creditRects];
-    const renderBlocks = blocks.filter(block => sourcedIds.has(block.id)).map((block) => ({ ...block, eraseRect: getEraseRect(source, block, pageInkMask) }));
+    const regions = new Map<number, LetteringRegion>();
+    const transcribed = blocks.filter(block => sourcedIds.has(block.id));
+    const renderBlocks: TextBlock[] = transcribed.map(block => {
+      const neighbours = transcribed.filter(other => other.id !== block.id).map(other => other.rect);
+      const text = sourced.find(entry => entry.blockId === block.id)!.sourceText;
+      const region = locateLettering(source, block, text, neighbours);
+      if (region) {
+        regions.set(block.id, region);
+        const rect = clampRectToPage(expandRect(region.rect, 2), natural.width, natural.height);
+        return { ...block, rect, anchorRect: rect, layoutRect: rect, eraseRect: rect };
+      }
+      if (!block.manual && !block.inverted) {
+        const rect = insidePanel(source, block.rect);
+        if (rect !== block.rect) return { ...block, rect, anchorRect: rect, layoutRect: rect, eraseRect: rect };
+      }
+      return { ...block, eraseRect: getEraseRect(source, block, pageInkMask) };
+    });
     const providerSkippedSet = new Set(providerSkipped);
     const blockById = new Map(renderBlocks.map((block) => [block.id, block]));
     const candidates = sourced.filter((entry) => blockById.has(entry.blockId));
@@ -633,28 +744,17 @@ export class OverlayHost {
       drops.dedupeSkipped.push(entry.blockId);
       skip(entry, isSkippedDuplicate(entry) ? entry.warning! : reasons.get(entry.id) ?? "dropped-before-render:dedupeSkipped");
     }
-    // Leave containment trimming to grouping so it can recover missing renderable blocks.
-    const renderableEntries: TranslationEntry[] = [];
-    for (const entry of deduped.entries) {
-      const block = blockById.get(entry.blockId);
-      if (block && isLikelySmallLabel(block, entry)) {
-        drops.smallLabel.push(entry.blockId);
-        skip(entry, "small-label");
-      } else {
-        renderableEntries.push(entry);
-      }
-    }
-
-    // Include recoverable inputs, since a small label or a duplicate can
-    // still become the only usable translation during the fallback pass.
+    // Size alone cannot disqualify a transcribed sound effect or a short reply.
+    const renderableEntries = deduped.entries;
     const styleForBlock = pageLettering(renderInputEntries);
     stageTimings.postDetect = performance.now() - postDetectStarted;
 
     const groupingStarted = performance.now();
     const preGroupSkipped: TranslationEntry[] = [];
     // Whole-page boxes are already complete bubbles. Do not merge them into detector neighbours.
-    const isVision = (entry: TranslationEntry) => blockById.get(entry.blockId)?.source === "vision";
-    const groups = groupTranslationEntries(renderBlocks.filter(block => block.source !== "vision"), renderableEntries.filter(entry => !isVision(entry)), drops.dedupeSkipped, (entry) => preGroupSkipped.push(entry))
+    const independent = (block: TextBlock) => block.source === "vision" || regions.has(block.id);
+    const isIndependent = (entry: TranslationEntry) => independent(blockById.get(entry.blockId)!);
+    const groups = groupTranslationEntries(renderBlocks.filter(block => !independent(block)), renderableEntries.filter(entry => !isIndependent(entry)), drops.dedupeSkipped, (entry) => preGroupSkipped.push(entry))
       .sort((left, right) => rectArea(right.layoutRect) - rectArea(left.layoutRect) || left.id - right.id);
     const recovered = new Set(groups.filter((group) => group.orphan).flatMap((group) => group.entries));
     for (const entry of preGroupSkipped) {
@@ -662,8 +762,8 @@ export class OverlayHost {
       if (!recovered.has(entry)) skip(entry, "duplicate-region");
     }
     setPromoteDiagnostics({ ...readPromoteDiagnostics(), groups: groups.length, groupCount: groups.length, phase: "before-promote" });
-    promoteContainedTranslations(groups, renderInputEntries.filter(entry => !isVision(entry)), blockById, renderedById, skippedBlocks);
-    appendOrphanGroups(groups, renderBlocks, renderableEntries.filter(isVision), new Set());
+    promoteContainedTranslations(groups, renderInputEntries.filter(entry => !isIndependent(entry)), blockById, renderedById, skippedBlocks);
+    appendOrphanGroups(groups, renderBlocks, renderableEntries.filter(isIndependent), new Set());
     stageTimings.grouping = performance.now() - groupingStarted;
     const renderedRects: Rect[] = [];
     const visionPlates: { plate: Rect; textArea: Rect; outline: Set<number> }[] = [];
@@ -673,7 +773,7 @@ export class OverlayHost {
     const expandedLayouts = new Map(renderBlocks.map(block => {
       // Only extend a transcribed detector crop on white paper. Manual and
       // whole-page boxes have their own boundaries and must retain them.
-      const rect = block.source !== "vision" && !block.manual && !block.inverted
+      const rect = !independent(block) && !block.manual && !block.inverted
         ? enclosedDialogueRect(source, block.rect) : undefined;
       if (rect && !renderBlocks.some(other => other !== block && !overlapArea(block.rect, other.rect) &&
           overlapArea(rect, other.rect) > 0)) enclosed.set(block.id, rect);
@@ -683,35 +783,80 @@ export class OverlayHost {
       const expanded = expandedLayouts.get(block.id) ?? block.rect;
       const conflicts = renderBlocks.some(other => other.id !== block.id &&
         !overlapArea(block.rect, other.rect) && overlapArea(expanded, expandedLayouts.get(other.id)!) > 0);
-      return conflicts ? block.rect : expanded;
+      return partitionRegion(conflicts ? block.rect : expanded, renderBlocks.filter(other => other.id !== block.id).map(other => other.rect));
     };
     // An unreadable fallback must leave the source visible, even after an erase pass.
     const rejectOverflow = (block: TextBlock, entry: TranslationEntry) => {
       protectedRects.push(block.rect);
       skip(entry, "text-overflow");
     };
-    const queueVision = (block: TextBlock, entry: TranslationEntry) => {
+    const placedRegions: LetteringRegion[] = [];
+    const queueRegion = (block: TextBlock, entry: TranslationEntry) => {
       const start = performance.now();
       const style = styleForBlock(block, entry);
-      style.orientation = "h";
+      const region = regions.get(block.id);
+      const tall = block.rect.h >= 1.8 * block.rect.w;
+      const verticalEffect = tall && /[\p{Script=Han}\p{Script=Katakana}\p{Script=Hiragana}]/u.test(entry.translatedText) &&
+        (block.forcePlate === false || /[—―ー]{2,}/u.test(entry.translatedText)) &&
+        Array.from(entry.translatedText).length <= 8;
+      style.orientation = verticalEffect ? "v" : "h";
+      if (region) {
+        setLetteringContrast(style, region.fill);
+        style.weight = entry.style.inferred && entry.style.weight === 400 ? region.weight : entry.style.weight;
+        style.slant = region.angle || style.slant;
+        if (region.display) {
+          style.weight = 700;
+          style.outline = 3;
+          style.outlineColor = style.fill;
+        }
+      }
+      if (verticalEffect) {
+        if (style.weight < 600) style.weight = 700;
+        // With a tall crop an exaggerated angle can halve the legible size.
+        style.slant = Math.min(12, Math.max(-12, style.slant ?? 0));
+      }
       const plate = clampRectToPage(expandRect(block.rect, 3), natural.width, natural.height);
       const outline = dialogueOutline(source, plate);
-      const fit = (bounds: Rect) => fitVisionText(entry.translatedText, bounds,
-        (text, size) => measureLettering(context, text, size, style), natural.width, terms);
-      let layoutRect = avoidCredits(dialogueBounds(block), credits);
-      let typeset = fit(layoutRect);
-      const overlap = outlineOverlap(outline, natural.width, typeset.textRect);
-      if (overlap && !typeset.overflow) {
-        // Curved borders may enter a rectangular vision box at its corners.
-        // Keep a narrower layout only when it actually improves clearance.
-        const gap = Math.ceil(layoutRect.w * 0.06);
-        const inset = { ...layoutRect, x: layoutRect.x + gap, w: layoutRect.w - 2 * gap };
-        const alternative = fit(inset);
-        if (!alternative.overflow && alternative.fontSize >= typeset.fontSize * 0.8 &&
-            outlineOverlap(outline, natural.width, alternative.textRect) < overlap) {
-          layoutRect = inset;
-          typeset = alternative;
-        }
+      const paper = !region && !block.inverted && captionPaper(source, plate, outline);
+      if (paper && tall && style.weight === 400 && entry.style.inferred && /[!?！？]{2,}/u.test(entry.sourceText))
+        style.weight = 700;
+      if (!region && !paper) {
+        // No isolated ink and no verified white paper: keyline the lettering
+        // for contrast, leaving the illustration itself untouched.
+        setLetteringContrast(style, fallbackFill(block.inverted));
+        style.outline = Math.max(2, style.outline);
+        style.outlineColor = style.fill;
+      }
+      tuneSmallEffect(style, block, entry.translatedText, source);
+      // Narrow side captions are often condensed in the original. Apply
+      // the same horizontal scale to measurement and painting around center.
+      const condensed = tall && !verticalEffect && block.rect.w >= 36 && !style.slant;
+      const widthScale = condensed ? 0.82 : 1;
+      const measure = (text: string, size: number) => {
+        const metrics = measureLettering(context, text, size, style);
+        return { ...metrics, width: metrics.width * widthScale, endSpace: metrics.endSpace * widthScale };
+      };
+      const fit = (bounds: Rect) => region?.display
+        ? fitText(entry.translatedText, bounds, measure, { maxFontSize: region.rect.h * 0.82, terms })
+        : verticalEffect
+        ? fitText(entry.translatedText, bounds, measure, { ...readableFontRange(bounds, entry.translatedText, "", natural.width), orientation: "v", keepVertical: true })
+        : fitVisionText(entry.translatedText, bounds, measure, natural.width, terms);
+      const shortEffect = block.forcePlate === false && style.slant && !tall && block.rect.h <= 40;
+      const available = avoidCredits(region?.display || shortEffect ? block.rect : dialogueBounds(block), [...credits, ...placedTextRects]);
+      const layoutRect = condensed ? captionBounds(available, block.rect, outline, source.width) : available;
+      let typeset = fitLabel(layoutRect, style, (bounds, limit) => limit === undefined ? fit(bounds) :
+        fitText(entry.translatedText, bounds, measure, { maxFontSize: limit, terms }));
+      if (style.slant && typeset.overflow) {
+        style.slant = 0;
+        typeset = fit(letteringBounds(layoutRect, style));
+      }
+      if (!region?.display && !typeset.overflow && !style.slant && !condensed && outlineOverlap(outline, natural.width, typeset.textRect)) {
+        // A curved edge can come much closer on one side. Shift towards free
+        // paper before reducing the font, and compare the actual fitted run.
+        const inset = captionBounds(layoutRect, block.rect, outline, source.width);
+        const alternative = fit(letteringBounds(inset, style));
+        if (!alternative.overflow && outlineOverlap(outline, natural.width, alternative.textRect) <
+            outlineOverlap(outline, natural.width, typeset.textRect)) typeset = alternative;
       }
       if (typeset.overflow) {
         stageTimings.typeset += performance.now() - start;
@@ -720,12 +865,15 @@ export class OverlayHost {
       }
       style.fontSize = typeset.fontSize;
       style.lineCount = typeset.lines.length;
-      visionPlates.push({ plate, textArea: block.rect, outline });
-      placedPlateRects.push(plate);
-      queueText({ layoutRect, typeset, style });
+      if (region) placedRegions.push(region);
+      else if (paper) {
+        visionPlates.push({ plate, textArea: block.rect, outline });
+        placedPlateRects.push(plate);
+      }
+      queueText({ layoutRect, typeset, style, widthScale });
       renderedRects.push(block.rect);
       renderedById.set(entry.id, { ...entry, style, lines: typeset.lines, textRect: typeset.textRect,
-        overflow: typeset.overflow, status: "translated", warning: "page-vision" });
+        overflow: typeset.overflow, status: "translated", warning: block.source === "vision" ? "page-vision" : entry.warning });
       stageTimings.typeset += performance.now() - start;
       return typeset.textRect;
     };
@@ -752,8 +900,8 @@ export class OverlayHost {
       const duplicateFallback = group.orphan && isSkippedDuplicate(firstEntry);
       let firstBlock = blockById.get(firstEntry.blockId) ?? group.blocks[0];
       if (!firstEntry || !firstBlock) continue;
-      if (firstBlock.source === "vision" && firstBlock.forcePlate) {
-        const textRect = queueVision(firstBlock, firstEntry);
+      if (regions.has(firstBlock.id) || (firstBlock.source === "vision" && firstBlock.forcePlate)) {
+        const textRect = queueRegion(firstBlock, firstEntry);
         if (!textRect) continue;
         debugGroups.push({ blockIds: [firstBlock.id], anchorRect: firstBlock.rect,
           entries: [{ entryId: firstEntry.id, blockId: firstBlock.id, textRect }] });
@@ -820,18 +968,15 @@ export class OverlayHost {
       const prepared: PreparedSegment[] = [];
       for (const [segmentIndex, segment] of segments.entries()) {
         const dialogue = bubbles.get(segment.block.id) || whiteBubbleRect(source, expandRect(segment.block.rect, 4), true);
-        if (dialogue) {
+        const shortEffect = segment.block.forcePlate === false && segment.style.slant &&
+          segment.block.rect.w > segment.block.rect.h && segment.block.rect.h <= 40;
+        if (dialogue && !shortEffect) {
           segment.layoutRect = dialogueBounds(segment.block);
-        } else if (vision) {
-          segment.layoutRect = segment.block.rect;
-        } else if (segment.layoutRect.w < 40 && Array.from(segment.text).length >= 4) {
-          const targetWidth = Math.min(120, Math.max(60, segment.layoutRect.w * 1.6));
-          const extra = targetWidth - segment.layoutRect.w;
-          segment.layoutRect = { x: Math.max(0, segment.layoutRect.x - extra / 2), y: segment.layoutRect.y, w: targetWidth, h: segment.layoutRect.h };
-        }
+        } else segment.layoutRect = segment.block.rect;
         const initialBounds = segment.layoutRect;
         segment.layoutRect = avoidCredits(initialBounds, credits);
         segment.style.orientation = resolveBlockOrientation(segment.block.rect, segment.style.orientation);
+        tuneSmallEffect(segment.style, segment.block, segment.text, source);
         if (shouldPreferHorizontalNarrow(segment.text, segment.block.rect, segment.style.orientation)) segment.style.orientation = "h";
         const fontRange = readableFontRange(segment.layoutRect, segment.text, segment.entries[0].sourceText, natural.width);
         const typesetStarted = performance.now();
@@ -943,11 +1088,11 @@ export class OverlayHost {
 
       const index = skippedBlocks.findIndex((skip) => skip.blockId === entry.blockId && skip.reason === previous?.warning);
       if (index >= 0) skippedBlocks.splice(index, 1);
-      if (block.source === "vision" && block.forcePlate) {
-        if (queueVision(block, entry)) fallbackBlockIds.add(block.id);
+      if (regions.has(block.id) || (block.source === "vision" && block.forcePlate)) {
+        if (queueRegion(block, entry)) fallbackBlockIds.add(block.id);
         continue;
       }
-      const layoutRect = avoidCredits(block.source === "vision" ? block.rect : expandRect(block.rect, 2), credits);
+      const layoutRect = avoidCredits(dialogueBounds(block), [...credits, ...placedTextRects]);
       const typesetStarted = performance.now();
       const style = styleForBlock(block, entry);
       style.orientation = resolveBlockOrientation(block.rect, style.orientation);
@@ -999,6 +1144,14 @@ export class OverlayHost {
     }
     const confirmed = visionPlates.map(({ textArea }) => textArea);
     for (const rect of automaticRects) restoreSource(erasePixels, source, rect, confirmed);
+    // A full rectangle can cover a face or a panel edge. Restore paper only
+    // at the source strokes after the translation has been placed successfully.
+    for (const region of placedRegions) {
+      const rgba = [...region.fill, 255];
+      for (const pixel of region.mask) erasePixels.set(rgba, pixel * 4);
+      region.samples?.forEach((from, to) => erasePixels.set(source.data.subarray(from * 4, from * 4 + 4), to * 4));
+      counts.maskPlates++;
+    }
     // Explicit exclusions, failed translations and manual regions always win.
     for (const rect of protectedRects) restoreSource(erasePixels, source, rect);
     stageTimings.erase += performance.now() - plateStarted;
@@ -1009,6 +1162,10 @@ export class OverlayHost {
       context.beginPath();
       context.rect(command.layoutRect.x, command.layoutRect.y, command.layoutRect.w, command.layoutRect.h);
       context.clip();
+      if (command.widthScale && command.widthScale < 1) {
+        const { x, w } = command.typeset.textRect;
+        context.transform(command.widthScale, 0, 0, 1, (x + w / 2) * (1 - command.widthScale), 0);
+      }
       this.drawText(context, command.typeset, command.style);
       context.restore();
     }
@@ -1046,6 +1203,7 @@ export class OverlayHost {
   updateButton(button: HTMLButtonElement, entry: ImageEntry): void {
     const rect = entry.element.getBoundingClientRect();
     const width = document.documentElement.clientWidth || window.innerWidth;
+    const height = document.documentElement.clientHeight || window.innerHeight;
     const busy = entry.phase === "detecting" || entry.phase === "translating" || entry.phase === "rendering";
     // Ready also covers a page with no drawable text. Use the final coverage
     // count, since provisional entries and skipped crops cannot be toggled.
@@ -1064,6 +1222,19 @@ export class OverlayHost {
       button.setAttribute("aria-label", action);
       button.setAttribute("aria-busy", String(busy));
       button.ariaDisabled = String(busy || empty);
+    }
+    // A fixed button must disappear with its image. Leave room for its touch
+    // target so a sliver of the previous page cannot cover the next button.
+    const visibleWidth = Math.min(width, rect.right) - Math.max(0, rect.left);
+    const visibleHeight = Math.min(height, rect.bottom) - Math.max(0, rect.top);
+    const image = entry.element;
+    const outside = !rect.width || !rect.height || visibleWidth < Math.min(44, rect.width) || visibleHeight < Math.min(44, rect.height);
+    const hidden = outside || image.hidden || (image.checkVisibility
+      ? !image.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+      : window.getComputedStyle?.(image).visibility === "hidden");
+    if (hidden) {
+      button.style.visibility = "hidden";
+      return;
     }
     button.style.right = `${Math.max(6, width - rect.right + 6)}px`;
     button.style.top = `${Math.max(0, rect.top + 6)}px`;
@@ -1179,18 +1350,35 @@ export class OverlayHost {
     // Resolve fitText's horizontal override before measurement and keep it for drawText.
     if (shouldPreferHorizontalNarrow(text, rect, style.orientation)) style.orientation = "h";
     const measure = (value: string, fontSize: number) => measureLettering(context, value, fontSize, style);
-    return fitText(text, rect, measure, { ...range, orientation: style.orientation, align: style.align,
-      lineHeight: 1.18, lineCount: style.lineCount, preserveLineCount: false, preferredLines, style, terms });
+    return fitLabel(rect, style, (bounds, limit = range.maxFontSize) =>
+      fitText(text, bounds, measure, { ...range, maxFontSize: Math.min(limit, range.maxFontSize),
+        orientation: style.orientation, align: style.align, lineHeight: 1.18,
+        lineCount: style.lineCount, preserveLineCount: false, preferredLines, style, terms }));
   }
 
   private drawText(context: CanvasRenderingContext2D, typeset: TypesetResult, style: EntryStyle): void {
     context.save();
+    if (style.slant) {
+      const radians = style.slant * Math.PI / 180;
+      const c = Math.cos(radians), s = Math.sin(radians);
+      const r = typeset.textRect, x = r.x + r.w / 2, y = r.y + r.h / 2;
+      context.transform(c, s, -s, c, x * (1 - c) + y * s, y * (1 - c) - x * s);
+    }
     context.font = canvasFont(typeset.fontSize, style);
     context.textBaseline = "top";
     context.lineJoin = "round";
     context.lineWidth = style.outline;
     if (style.orientation === "v") {
-      for (const glyph of typeset.glyphs) this.drawGlyph(context, glyph.text, glyph.x, glyph.y, style);
+      for (const glyph of typeset.glyphs) {
+        if (/^[—―ー…]$/u.test(glyph.text)) {
+          // Rotate around the glyph cell, not the page origin. Preserve the
+          // original characters for coverage checks and copy/paste.
+          context.save();
+          context.transform(0, 1, -1, 0, glyph.x, glyph.y + typeset.fontSize / 2);
+          this.drawGlyph(context, glyph.text, 0, -typeset.fontSize / 2, style);
+          context.restore();
+        } else this.drawGlyph(context, glyph.text, glyph.x, glyph.y, style);
+      }
       context.restore();
       return;
     }
@@ -1199,7 +1387,7 @@ export class OverlayHost {
       const centerX = typeset.textRect.x + typeset.textRect.w / 2;
       const x = style.align === "left" ? typeset.textRect.x :
         style.align === "right" ? typeset.textRect.x + typeset.textRect.w + endSpace : centerX + endSpace / 2;
-      this.drawGlyph(context, line, x, typeset.textRect.y + lineIndex * typeset.lineHeight, style, style.align);
+      this.drawGlyph(context, compactPunctuation(line), x, typeset.textRect.y + lineIndex * typeset.lineHeight, style, style.align);
     }
     context.restore();
   }
@@ -1223,10 +1411,16 @@ function emptyEraseStages(): EraseStageTimings { return { maskBuild: 0, perGroup
 function measureLettering(context: CanvasRenderingContext2D, text: string, size: number, style: EntryStyle) {
   context.font = canvasFont(size, style);
   context.textAlign = "left";
-  const { width, actualBoundingBoxRight } = context.measureText(text);
-  const endSpace = style.orientation === "h" && /[。，、！？；：]$/u.test(text) && actualBoundingBoxRight > 0
+  const run = style.orientation === "h" ? compactPunctuation(text) : text;
+  const { width, actualBoundingBoxRight } = context.measureText(run);
+  const endSpace = style.orientation === "h" && /[。，、！？；：]$/u.test(run) && actualBoundingBoxRight > 0
     ? Math.min(size * 0.6, Math.max(0, width - actualBoundingBoxRight - Math.max(1, style.outline / 2))) : 0;
   return { width, height: size, endSpace };
+}
+
+/** Use the narrow font forms for repeated emphasis without mutating the translation. */
+function compactPunctuation(text: string): string {
+  return text.replace(/[！？]{2,}/gu, marks => marks.replaceAll("！", "!").replaceAll("？", "?"));
 }
 
 function canvasFont(size: number, style: EntryStyle): string {

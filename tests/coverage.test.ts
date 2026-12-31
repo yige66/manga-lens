@@ -118,6 +118,21 @@ function result(entries: TranslationEntry[], skippedBlocks: number[], uncoveredB
 }
 
 describe("provider coverage plans", () => {
+  it("repairs confirmed sources despite skip flags, duplicate IDs, empty text and failed rendering", () => {
+    const blocks = [0, 1, 2, 3, 4, 5].map(id => ({ ...block(id), sourceText: "Wait!" }));
+    const plan = planCoverage(blocks, [entry(0), entry(0), { ...entry(1), sourceText: "" },
+      { ...entry(2), translatedText: "..." }, { ...entry(3), overflow: true }, { ...entry(4), status: "failed" }], [5]);
+    expect(plan.coveredBlocks).toEqual([]);
+    expect(plan.uncoveredBlocks).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it("replaces an invalid entry and removes its skip flag after a successful repair", () => {
+    const first = result([{ ...entry(3), translatedText: "" }], [3], []);
+    const plan = planCoverage([block(3)], [], []);
+    const merged = mergeRetryResult(first, result([entry(3)], [], []), plan);
+    expect(merged.entries.map(e => e.translatedText)).toEqual(["译文3"]);
+    expect(merged.skippedBlocks).toEqual([]);
+  });
   it("limits backfill to the four largest blocks", () => {
     const policy = new BackfillPolicy([1, 5, 2, 4, 3].map((n) => areaBlock(n, 0, 0, n, n)), 0);
     expect(policy.candidates.map((b) => b.id)).toEqual([5, 4, 3, 2]);

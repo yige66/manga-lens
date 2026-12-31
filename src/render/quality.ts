@@ -341,7 +341,8 @@ function hasLargerRowNeighbour(left: Rect, right: Rect): boolean {
 export function isCreditLine(entry: Pick<TranslationEntry, "sourceText"> & Partial<Pick<TextBlock, "rect" | "textLikelihood" | "source">>): boolean {
   const source = entry.sourceText.trim();
   return (entry.source !== "bubble" && (entry.textLikelihood ?? 1) < 0.05 && (entry.rect?.h ?? Infinity) < 24)
-    || /^(translation|lettering|by\b|art by|story by|cover|editor|www\.|home\s*page\b)/i.test(source)
+    || /^(?:(?:translation|lettering|cover(?: art)?|editor|art|story)\s*(?::|\bby\b)|www\.|home\s*page\s*:)/i.test(source)
+    || /^by\s+(?!(?:the|my|our|his|her|your|then|now|tomorrow|any|no|all)\b)[\p{L}.’'-]+(?:\s+[\p{L}.’'-]+){1,3}$/iu.test(source)
     || /^©|^在.*在线阅读$|^<[^>]+>$/u.test(source);
 }
 

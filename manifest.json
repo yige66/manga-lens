@@ -4,6 +4,7 @@
   "version": "0.2.0",
   "description": "Detect and translate text blocks in manga images on web pages.",
   "permissions": ["storage", "contextMenus", "scripting", "activeTab"],
+  "content_security_policy": { "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
   "host_permissions": ["<all_urls>", "http://127.0.0.1/*"],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_title": "Manga Lens", "default_popup": "popup.html" },

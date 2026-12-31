@@ -1,6 +1,6 @@
 import type { ProviderKind, ProviderRequest, ProviderResult } from "../shared/contracts.js";
 import { providerCacheKey, ProviderError, type ImageProvider } from "../shared/providers.js";
-import { filterEmptyTranslations, filterPlaceholderTranslations } from "../providers/response.js";
+import { filterEmptyTranslations } from "../providers/response.js";
 import { filterUnknownProviderIds, validateProviderRequest, validateProviderResult } from "../shared/validation.js";
 import type { TranslationCache } from "./cache.js";
 
@@ -32,45 +32,43 @@ export class TranslationService {
       provider: request.provider,
       sourceLang: request.sourceLang,
       targetLang: request.targetLang,
-      glossaryIdentity: JSON.stringify(request.glossary ?? []),
+      glossaryIdentity: JSON.stringify([request.glossary ?? [], request.pageContext ?? ""]),
       styleVersion: request.styleVersion ?? "s2-default",
-      blockScope: JSON.stringify({ policy: "s8-explicit-uncovered-v1", blocks: request.blocks.map((block) => ({ id: block.id, rect: block.rect, orientation: block.orientation })) })
+      blockScope: JSON.stringify({ policy: "paired-transcripts-v3", blocks: request.blocks.map((block) => ({ id: block.id, rect: block.rect, orientation: block.orientation, source: block.sourceText })) })
     });
-    let cached = request.skipCache ? undefined : await this.cache.get(key);
+    const cached = request.skipCache ? undefined : await this.cache.get(key);
     throwIfAborted(signal);
     if (cached) {
-      if (!Array.isArray(cached.uncoveredBlocks)) cached.uncoveredBlocks = [];
-      if (!Array.isArray(cached.skippedBlocks)) cached.skippedBlocks = [];
-      if (!Array.isArray(cached.entries)) cached.entries = [];
-      const filteredCached = filterPlaceholderTranslations(filterEmptyTranslations(cached).result);
-      if (filteredCached.placeholderBlocks.length) {
-        await this.cache.delete(key);
-        cached = undefined;
-      } else {
-        cached = filteredCached.result;
+      const candidate = { ...cached, requestId: request.requestId };
+      if (validateProviderResult(candidate, request) && isComplete(candidate, request)
+          && !filterEmptyTranslations(candidate, request.glossary).emptyBlocks.length) {
+        return { ...candidate, cached: true,
+          usage: { ...candidate.usage, elapsedMs: performance.now() - startedAt, cacheHit: true } };
       }
-    }
-    if (cached && validateProviderResult({ ...cached, requestId: request.requestId, pageId: request.pageId, provider: request.provider, targetLang: request.targetLang }, request)) {
-      return {
-        ...cached,
-        requestId: request.requestId,
-        pageId: request.pageId,
-        provider: request.provider,
-        targetLang: request.targetLang,
-        cached: true,
-        usage: { ...cached.usage, elapsedMs: performance.now() - startedAt, cacheHit: true }
-      };
+      await this.cache.delete(key);
+      throwIfAborted(signal);
     }
     const provider = this.providers[request.provider];
     if (!provider) throw new ProviderError("PROVIDER_REJECTED", `Provider ${request.provider} is unavailable`, false);
     const result = await provider.translateImage(request, signal);
     throwIfAborted(signal);
-    const filtered = filterUnknownProviderIds(filterEmptyTranslations(filterPlaceholderTranslations(result).result).result, request).result;
-    if (!validateProviderResult(filtered, request)) throw new ProviderError("SCHEMA_INVALID", describeResultFailure(filtered, request), false);
+    const known = filterUnknownProviderIds(result, request).result;
+    if (!validateProviderResult(known, request) || known.targetLang !== request.targetLang)
+      throw new ProviderError("SCHEMA_INVALID", describeResultFailure(known, request), false);
+    const filtered = filterEmptyTranslations(known, request.glossary).result;
+    const accounted = new Set([...filtered.entries.map(item => item.blockId), ...filtered.skippedBlocks, ...filtered.uncoveredBlocks]);
+    const missing = request.blocks.filter(block => !accounted.has(block.id));
+    if (missing.length) filtered.uncoveredBlocks = [...filtered.uncoveredBlocks, ...missing.map(block => block.id)];
     throwIfAborted(signal);
-    if (filtered.entries.length > 0) await this.cache.set(key, { ...filtered, cached: false });
+    if (isComplete(filtered, request)) await this.cache.set(key, { ...filtered, cached: false });
     return { ...filtered, cached: false, usage: { ...filtered.usage, elapsedMs: performance.now() - startedAt, cacheHit: false } };
   }
+}
+
+/** Only validated one-to-one translations are reusable; a partial sheet needs a new pass. */
+function isComplete(result: ProviderResult, request: ProviderRequest): boolean {
+  return result.targetLang === request.targetLang && result.entries.length > 0 &&
+    result.entries.length === request.blocks.length && !result.skippedBlocks.length && !result.uncoveredBlocks.length;
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
