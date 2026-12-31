@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Manga Lens 设置</title>
+  <link rel="stylesheet" href="tokens.css">
+</head>
+<body class="options">
+  <main>
+    <header>
+      <h1><img id="logo-mark" width="486" height="112" alt="Manga Lens"><span class="stamp">设置</span></h1>
+      <img class="comic" src="assets/brand/comic.svg" width="506" height="176" alt="">
+    </header>
+    <section aria-labelledby="service">
+      <h2 id="service">翻译服务</h2>
+      <div class="fields">
+        <div>
+          <label for="provider">服务类型</label>
+          <select id="provider">
+            <option value="bridge">本地服务（Bridge）</option>
+            <option value="openai">OpenAI 兼容</option>
+          </select>
+        </div>
+        <div id="bridgeFields">
+          <label for="bridgeUrl">服务地址</label>
+          <input id="bridgeUrl" type="url" spellcheck="false">
+        </div>
+        <div id="openaiFields" hidden>
+          <label for="openaiBaseUrl">服务地址</label>
+          <input id="openaiBaseUrl" type="url" spellcheck="false">
+        </div>
+      </div>
+      <div class="fields" id="modelFields" hidden>
+        <div>
+          <label for="openaiModel">模型名称</label>
+          <input id="openaiModel" spellcheck="false" placeholder="输入模型名称">
+        </div>
+        <div>
+          <label for="openaiApiKey">密钥（API Key）</label>
+          <input id="openaiApiKey" type="password" autocomplete="off">
+        </div>
+      </div>
+      <div class="row connection">
+        <button id="testConnection">测试连接</button>
+        <p id="connection" role="status"></p>
+      </div>
+    </section>
+    <section aria-labelledby="behaviour">
+      <h2 id="behaviour">阅读偏好</h2>
+      <div class="row">
+        <label for="enabled">图片翻译</label>
+        <input id="enabled" type="checkbox" role="switch">
+      </div>
+      <div class="row">
+        <label for="autoTranslate">自动翻译</label>
+        <input id="autoTranslate" type="checkbox" role="switch">
+      </div>
+      <div class="row">
+        <label for="pageVisionFallback">整页补译
+          <small id="visionHelp">向 OpenAI 兼容服务发送整页图片，可能产生费用。</small>
+          <small id="visionLocal" hidden>仅在使用 OpenAI 兼容服务时生效。</small>
+        </label>
+        <input id="pageVisionFallback" type="checkbox" role="switch">
+      </div>
+      <div>
+        <label for="targetLang">译文语言 <small>zh-CN 表示简体中文</small></label>
+        <input id="targetLang" spellcheck="false">
+      </div>
+    </section>
+    <section aria-labelledby="terms">
+      <h2 id="terms">自定义词表</h2>
+      <div>
+        <div class="terms-heading">
+          <label for="glossary">原文=译文 <small>每行一组</small></label>
+          <span id="termCount"></span>
+        </div>
+        <textarea id="glossary" rows="4" aria-describedby="termCount termHint" spellcheck="false" placeholder="先生=老师"></textarea>
+        <div class="term-feedback">
+          <p id="termHint" role="status" data-state="error"></p>
+          <button id="locateTerm" type="button" aria-describedby="termHint" hidden>定位</button>
+        </div>
+      </div>
+    </section>
+    <section aria-labelledby="advanced">
+      <h2 id="advanced">高级设置</h2>
+      <div class="fields">
+        <div id="batchTimeoutRow" hidden>
+          <label for="batchTimeoutMs">每批等待时间 <small>毫秒</small></label>
+          <input id="batchTimeoutMs" type="number" min="1" inputmode="numeric">
+        </div>
+        <div id="translateBudgetRow" hidden>
+          <label for="translateBudgetMs">翻译总时限 <small>毫秒</small></label>
+          <input id="translateBudgetMs" type="number" min="60000" max="600000" step="1000" inputmode="numeric">
+        </div>
+      </div>
+      <div class="row">
+        <label for="debug">调试模式</label>
+        <input id="debug" type="checkbox" role="switch">
+      </div>
+    </section>
+    <footer>
+      <p id="status" role="status"></p>
+      <button id="restore">恢复默认</button>
+      <button id="save" class="primary" aria-keyshortcuts="Control+s Meta+s" title="保存（Ctrl+S / ⌘S）" disabled>保存</button>
+    </footer>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>

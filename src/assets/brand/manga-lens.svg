@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 486 112" role="img" aria-label="Manga Lens">
+  <title>Manga Lens</title>
+  <!-- The lettering is drawn as paths so the popup and the large title scale together. -->
+  <path d="M4 103 18 73 2 79 24 20 264 4 251 24 470 12 460 49 479 39 443 106 264 93 249 109 257 86Z" fill="#090909"/>
+  <path d="m14 91 10-32-13 7 18-45L263 7l-12 60 12 10-173 12 6-6Z" fill="#090909" stroke="#fff" stroke-width="5" stroke-linejoin="bevel"/>
+  <g transform="translate(35 28) rotate(-3) skewX(-10)" fill="#fff" fill-rule="evenodd">
+    <path d="M0 55V0H15L23 21 31 0H46V55H32V26L23 46 14 26V55Z"/>
+    <path d="M48 55 61 0H80L92 55H77L75 45H64L62 55ZM66 34H73L70 14Z"/>
+    <path d="M95 55V0H109L122 26V0H135V55H121L108 30V55Z"/>
+    <path d="M148 0H181V16H167V12H154V43H167V34H160V23H181V55H148L140 47V8Z"/>
+    <path d="M184 55 197 0H216L228 55H213L211 45H200L198 55ZM202 34H209L206 14Z"/>
+  </g>
+  <path fill="#fff" stroke="#090909" stroke-width="6" d="m278 12 178 8-6 17 16-8-23 62-188-4 13-28-10 5Z"/>
+  <g transform="translate(284 25) rotate(1.5) skewX(-12)" fill="#090909">
+    <path d="M0 51V0H14V39H33V51Z"/>
+    <path d="M36 51V0H71V12H50V20H68V31H50V39H71V51Z"/>
+    <path d="M75 51V0H89L101 24V0H114V51H101L88 27V51Z"/>
+    <path d="M125 0H158V16H145V11H132V18L158 26V43L151 51H118V35H132V40H144V33L118 25V7Z"/>
+  </g>
+  <path fill="#ed002b" d="m272 3-24 54 12-5-26 57 43-66-13 5 24-45Z"/>
+  <path fill="#fff" stroke="#090909" stroke-width="3" d="m464 3 3 12 14 3-15 6-7 14-2-13-14-3 14-6Z"/>
+</svg>

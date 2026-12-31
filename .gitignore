@@ -1,0 +1,13 @@
+node_modules/
+dist/
+tmp/
+*.log
+.env
+.env.*
+*.pem
+*.key
+.codegraph/
+.playwright-mcp/
+tests/fixtures/local/
+coverage/
+.DS_Store

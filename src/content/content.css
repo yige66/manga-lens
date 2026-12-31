@@ -1,0 +1,15 @@
+/* Content styles run on arbitrary reader origins. Resolve both files in the extension. */
+@font-face {
+  font-family: "Manga Lens Noto Sans SC";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("chrome-extension://__MSG_@@extension_id__/fonts/noto-sans-sc-chinese-simplified-400.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Manga Lens Noto Serif SC";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("chrome-extension://__MSG_@@extension_id__/fonts/noto-serif-sc-chinese-simplified-400.woff2") format("woff2");
+}

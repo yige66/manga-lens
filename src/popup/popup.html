@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Manga Lens</title>
+  <link rel="stylesheet" href="tokens.css">
+</head>
+<body class="popup">
+  <main>
+    <header>
+      <h1><img id="logo-mark" width="486" height="112" alt="Manga Lens"></h1>
+    </header>
+    <div class="row master">
+      <svg class="symbol" viewBox="0 0 24 24" aria-hidden="true">
+        <path fill-rule="evenodd" d="M1 3h22v18H1Zm3 3v12h16V6Z"/>
+        <circle cx="8" cy="10" r="2"/>
+        <path d="m3 18 5-5 2 2 6-7 5 6v5H3Z"/>
+      </svg>
+      <label for="enabled">图片翻译</label>
+      <input id="enabled" type="checkbox" role="switch" aria-describedby="enabledHelp" disabled>
+    </div>
+    <div class="row">
+      <svg class="symbol" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="m11 1 10 0-7 9 7-1L5 24l4-11-6 1Z"/>
+      </svg>
+      <label for="autoTranslate">自动翻译</label>
+      <input id="autoTranslate" type="checkbox" role="switch" disabled>
+    </div>
+    <p id="enabledHelp"><span>开启后可进入设置。</span>选中文字，右键即可翻译。</p>
+    <dl>
+      <dt>服务</dt><dd id="provider">…</dd>
+      <dt>模型</dt><dd id="model">…</dd>
+    </dl>
+    <button id="openSettings" class="primary" title="设置翻译服务、阅读偏好和词表" disabled>进入详情页</button>
+    <p id="status" role="status" data-state="error"></p>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Manga Lens",
+  "version": "0.2.0",
+  "description": "Detect and translate text blocks in manga images on web pages.",
+  "permissions": ["storage", "contextMenus", "scripting", "activeTab"],
+  "host_permissions": ["<all_urls>", "http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_title": "Manga Lens", "default_popup": "popup.html" },
+  "options_page": "options.html",
+  "web_accessible_resources": [{ "resources": ["detect-worker.js", "fonts/*.woff2"], "matches": ["<all_urls>"] }],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["main-world.js"],
+      "all_frames": true,
+      "run_at": "document_idle",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}
