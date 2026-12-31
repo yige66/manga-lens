@@ -3,7 +3,7 @@ import { OpenAIProvider } from "../providers/openai.js";
 import { PAGE_VISION_PROMPT, PAGE_VISION_TIMEOUT_MS } from "../providers/page-vision.js";
 import { DEFAULT_SETTINGS, normalizeOpenAIModel, type BridgeProviderConfig, type DetectImagePayload, type ErrorCode, type MLMessage, type MLResponse, type OpenAIProviderConfig, type ProviderConfig, type ProviderRequest, type ScannerSettings } from "../shared/contracts.js";
 import { ProviderError } from "../shared/providers.js";
-import { describeMessageRejection, errorResponse, isOversizedPageVision, normalizeEnabled, resultResponse, validateMessage } from "../shared/validation.js";
+import { describeMessageRejection, errorResponse, isOversizedPageVision, normalizeEnabled, normalizeTargetLang, resultResponse, validateMessage } from "../shared/validation.js";
 import { detectBlocksInWorker, type DetectWorkerLike } from "../content/detect-worker-client.js";
 import type { DetectResult } from "../detect/detect.js";
 import { createTranslationCache, type TranslationCache } from "./cache.js";
@@ -30,20 +30,23 @@ chrome.contextMenus?.onClicked.addListener(async (info, tab) => {
   if (!text) return;
   await settingsReady;
   if (!settings.contextMenuEnabled) return;
+  const tabId = tab.id;
+  const requestId = crypto.randomUUID();
+  const show = (state: "loading" | "success" | "error", translation: string) =>
+    chrome.tabs.sendMessage(tabId, { type: "ML_SHOW_TEXT_TRANSLATION", requestId, state, text, translation },
+      { frameId: info.frameId ?? 0 }).catch(() => undefined); // The frame may have navigated away.
+  await show("loading", "正在翻译…");
   const openai = settings.provider === "openai";
-  let translation: string;
   try {
-    translation = openai
+    const translation = openai
       ? await new OpenAIProvider(openaiConfig()).translateText(text, settings.targetLang)
-      : await new BridgeProvider(bridgeConfig()).translateText(text);
+      : await new BridgeProvider(bridgeConfig()).translateText(text, settings.targetLang);
+    if (settings.contextMenuEnabled) await show("success", translation);
   } catch (error) {
     const reason = error instanceof ProviderError && error.code === "PROVIDER_TIMEOUT" ? "请求超时"
       : openai ? "请检查 OpenAI 服务与密钥" : "请检查本地 Bridge 服务";
-    translation = `翻译失败：${reason}`;
+    if (settings.contextMenuEnabled) await show("error", `翻译失败：${reason}`);
   }
-  if (!settings.contextMenuEnabled) return;
-  await chrome.tabs.sendMessage(tab.id, { type: "ML_SHOW_TEXT_TRANSLATION", text, translation },
-    { frameId: info.frameId ?? 0 }).catch(() => undefined); // The frame may have navigated away.
 });
 
 chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse: (response: MLResponse<unknown>) => void) => {
@@ -65,14 +68,15 @@ chrome.storage?.onChanged?.addListener((changes, areaName) => {
   if (areaName !== "local") return;
   let changed = false;
   for (const [key, value] of Object.entries(changes)) {
-    if (!(key in settings)) continue;
+    if (key === "sourceLang" || !(key in settings)) continue;
     const next = value.newValue;
     if (key === "enabled") {
       settings.enabled = normalizeEnabled(next);
       if (!settings.enabled) for (const controller of activeTranslations.values()) controller.abort();
       continue;
     }
-    if (key === "glossary" && Array.isArray(next)) settings.glossary = next as ScannerSettings["glossary"];
+    if (key === "targetLang") settings.targetLang = normalizeTargetLang(next);
+    else if (key === "glossary" && Array.isArray(next)) settings.glossary = next as ScannerSettings["glossary"];
     else if (key === "providerConfig" && next && typeof next === "object") {
       const config = next as ProviderConfig;
       settings.providerConfig = config.kind === "openai" ? { ...config, model: normalizeOpenAIModel(config.model) } : config;
@@ -95,9 +99,10 @@ async function routeMessage(message: MLMessage): Promise<MLResponse<unknown>> {
       if (!settings.enabled || !settings.pageVisionFallback || settings.provider !== "openai" || !settings.providerConfig.enabled) return resultResponse(message.requestId, null);
       const provider = new OpenAIProvider({ ...openaiConfig(), timeoutMs: PAGE_VISION_TIMEOUT_MS });
       const payload = message.payload;
-      const content = payload.kind === "page-vision"
-        ? await provider.pageVision(payload.image_url.url, payload.prompt, settings.glossary)
-        : await provider.pageVision(payload.dataUrl, PAGE_VISION_PROMPT, settings.glossary);
+      const content = await provider.pageVision(
+        payload.kind === "page-vision" ? payload.image_url.url : payload.dataUrl,
+        payload.kind === "page-vision" ? payload.prompt : PAGE_VISION_PROMPT,
+        settings.glossary, settings.targetLang);
       return resultResponse(message.requestId, content);
     }
     case "ML_LOAD_IMAGE": return loadImage(message.requestId, message.payload.url);
@@ -133,7 +138,7 @@ async function translateImage(requestId: string, request: ProviderRequest): Prom
   const controller = new AbortController();
   activeTranslations.set(requestId, controller);
   try {
-    const result = await service.translate({ ...request, requestId }, controller.signal);
+    const result = await service.translate({ ...request, requestId, sourceLang: settings.sourceLang }, controller.signal);
     return resultResponse(requestId, result);
   } catch (error) {
     return errorResponse(requestId, errorCode(error), safeErrorMessage(error), retryable(error));
@@ -202,7 +207,9 @@ async function hydrateSettings(): Promise<void> {
   if (typeof chrome === "undefined" || !chrome.storage?.local) return;
   const stored = await chrome.storage.local.get(null);
   for (const [key, value] of Object.entries(stored)) {
+    if (key === "sourceLang") continue;
     if (key === "enabled") settings.enabled = normalizeEnabled(value);
+    else if (key === "targetLang") settings.targetLang = normalizeTargetLang(value);
     else if (key === "providerConfig" && value && typeof value === "object") {
       const config = value as ProviderConfig;
       settings.providerConfig = config.kind === "openai" ? { ...config, model: normalizeOpenAIModel(config.model) } : config;

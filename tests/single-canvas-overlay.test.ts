@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import * as dedupe from "../src/render/dedupe.js";
 import * as erase from "../src/render/erase.js";
 import * as quality from "../src/render/quality.js";
@@ -122,17 +123,32 @@ async function render(host: OverlayHost, pageId = "page-1"): Promise<FakeElement
   return (host as unknown as { root: FakeElement }).root;
 }
 
+it("embeds the exact shared controls in the shadow root without external resources or document styles", () => {
+  const host = new OverlayHost(document);
+  const css = host.shadow.children[0].textContent!;
+  for (const token of ["--ink: #121212", "--red: #ed002b", "--action: #dc0027", "--white: #fff", "--target: 44px",
+    "--frame:", "--control-border:", "--panel-shadow:", "--slant:", "--bold:"]) expect(css).toContain(token);
+  const shared = readFileSync(new URL("../src/ui/controls.css", import.meta.url), "utf8");
+  expect(css.replaceAll("\r\n", "\n")).toContain(shared.replaceAll("\r\n", "\n"));
+  for (const selector of [".translate-button", ".ml-text-translation", ".ml-text-close", ".debug-label"]) expect(css).toContain(selector);
+  expect(css).toContain("forced-colors: active");
+  expect(css).toContain("prefers-reduced-motion: no-preference");
+  expect(css).not.toMatch(/url\(|@import|#F7F3EA|#B23A2E|\.popup|\.options/i);
+});
+
 it("names the image button's current action for keyboard and screen reader users", () => {
   const host = new OverlayHost(document);
   const entry = createImageEntry(document.createElement("img"), DEFAULT_SETTINGS);
   const button = host.button(entry, vi.fn());
   expect(button.textContent).toBe("译");
+  expect(button.getAttribute("data-state")).toBe("translate");
   expect(button.getAttribute("aria-label")).toBe("翻译这张图片");
   for (const phase of ["detecting", "translating", "rendering", "failed", "ready"] as const) {
     entry.phase = entry.state.phase = phase;
     host.updateButton(button, entry);
     const busy = phase !== "failed" && phase !== "ready";
     expect(button.getAttribute("aria-busy")).toBe(String(busy));
+    expect(button.getAttribute("data-state")).toBe(busy ? "busy" : phase === "failed" ? "retry" : "translate");
     expect(button.textContent).toBe(busy ? "处理中" : phase === "failed" ? "重试" : "译");
     expect(button.title).toContain(busy ? "处理中" : phase === "failed" ? "重试" : "显示译文");
   }
@@ -141,6 +157,25 @@ it("names the image button's current action for keyboard and screen reader users
   expect(button.textContent).toBe("原文");
   expect(button.getAttribute("aria-label")).toBe("显示原文");
   expect(button.title).toBe("显示原文");
+  expect(button.getAttribute("data-state")).toBe("original");
+});
+
+it("keeps an image button behind the selection card out of the tab order only while covered", () => {
+  const host = new OverlayHost(document);
+  const entry = createImageEntry(document.createElement("img"), DEFAULT_SETTINGS);
+  const button = host.button(entry, vi.fn());
+  let top = 64;
+  button.getBoundingClientRect = () => ({ x: 288, y: top, width: 60, height: 44 }) as DOMRect;
+  host.setCardBounds({ x: 20, y: 60, w: 320, h: 116 });
+  expect(button.style.visibility).toBe("hidden");
+  top = 300;
+  host.updateButton(button, entry);
+  expect(button.style.visibility).toBe("");
+  top = 64;
+  host.updateButton(button, entry);
+  expect(button.style.visibility).toBe("hidden");
+  host.setCardBounds();
+  expect(button.style.visibility).toBe("");
 });
 
 it("shows an empty result only after the final count and keeps failure retries and later translations usable", () => {
@@ -152,6 +187,7 @@ it("shows an empty result only after the final count and keeps failure retries a
   entry.renderedTranslations = 0;
   host.updateButton(button, entry);
   expect(button.textContent).toBe("无译文");
+  expect(button.getAttribute("data-state")).toBe("empty");
   expect(button.getAttribute("aria-label")).toContain("保留原图");
   expect(button.disabled).toBe(true);
   entry.state.showingTranslation = false;
@@ -159,6 +195,7 @@ it("shows an empty result only after the final count and keeps failure retries a
   host.updateButton(button, entry);
   expect(button.disabled).toBe(false);
   expect(button.textContent).toBe("重试");
+  expect(button.getAttribute("data-state")).toBe("retry");
   entry.phase = entry.state.phase = "ready";
   entry.renderedTranslations = 1;
   host.updateButton(button, entry);

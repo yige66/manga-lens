@@ -10,6 +10,8 @@ import type { EntryStyle, EraseStageTimings, Rect, RenderGroupDebug, RenderStage
 import type { ImageGeometry } from "./geometry.js";
 import { getImageGeometry } from "./geometry.js";
 import type { ImageEntry } from "./image-entry.js";
+import controls from "../ui/controls.css?raw";
+import overlay from "./overlay.css?raw";
 
 interface PlateCounts { maskPlates: number; rectPlates: number }
 
@@ -465,6 +467,7 @@ export class OverlayHost {
   private layers = new Map<string, LayerSet>();
   private renderPasses = new Map<string, number>();
   private buttonUpdaters = new Set<() => boolean>();
+  private cardBounds?: Rect;
   private syncHandler = () => this.syncLayers();
   private pagehideHandler = () => this.clearAllPages();
 
@@ -475,21 +478,9 @@ export class OverlayHost {
     this.shadow = this.host.attachShadow({ mode: "open" });
     this.root = doc.createElement("div");
     this.root.className = "root";
-    // Keep button rules inside the shadow boundary, away from host page controls.
+    // This sheet lives only in the shadow root, separate from the reader and canvas lettering.
     const style = doc.createElement("style");
-    style.textContent = `
-      .translate-button {
-        box-sizing: border-box; border: 2px solid #121212; border-radius: 6px 0 6px 0;
-        box-shadow: 2px 2px #121212; background: white; color: #121212;
-        cursor: pointer; padding: 4px 7px; font: 700 14px/1.2 system-ui, sans-serif; white-space: nowrap;
-      }
-      .translate-button:hover, .translate-button:focus-visible { background: #121212; color: white; box-shadow: 2px 2px #ed002b; }
-      .translate-button:active { background: #dc0027; color: white; box-shadow: none; }
-      .translate-button:focus-visible { outline: 2px solid #dc0027; outline-offset: 2px; }
-      .translate-button[aria-busy=true] { cursor: progress; }
-      .translate-button:disabled { background: white; color: #4a4a4a; border-color: currentColor; box-shadow: none; cursor: default; }
-      @media (pointer: coarse) { .translate-button { min-width: 44px !important; min-height: 44px !important; } }
-    `;
+    style.textContent = controls + "\n" + overlay;
     this.shadow.append(style, this.root);
     this.host.style.cssText = "all:initial!important;position:fixed!important;inset:0!important;z-index:2147483647!important;pointer-events:none!important;";
     window.addEventListener("scroll", this.syncHandler, { passive: true, capture: true });
@@ -502,6 +493,12 @@ export class OverlayHost {
 
   // The selection card is a sibling of the image layer in the shared shadow root.
   setImageLayerVisible(visible: boolean): void { this.root.hidden = !visible; }
+
+  /** A partially covered image action must not be an invisible keyboard stop. */
+  setCardBounds(bounds?: Rect): void {
+    this.cardBounds = bounds;
+    for (const update of this.buttonUpdaters) update();
+  }
 
   drawDebug(image: HTMLImageElement, geometry: ImageGeometry, blocks: TextBlock[]): void {
     this.mount();
@@ -524,7 +521,8 @@ export class OverlayHost {
       const label = document.createElement("span");
       label.textContent = String(block.id);
       label.className = "debug-label";
-      label.style.cssText = `position:fixed;left:${Math.max(0, r.x)}px;top:${Math.max(0, r.y - 18)}px;background:#fff;color:#0046a8;font:12px/16px sans-serif;padding:0 3px;pointer-events:none;`;
+      label.style.left = `${Math.max(0, r.x)}px`;
+      label.style.top = `${Math.max(0, r.y - 20)}px`;
       this.root.append(label); this.labels.set(block.id, label);
     });
     this.root.append(canvas); this.debugCanvas = canvas;
@@ -1052,29 +1050,35 @@ export class OverlayHost {
     // Ready also covers a page with no drawable text. Use the final coverage
     // count, since provisional entries and skipped crops cannot be toggled.
     const empty = entry.phase === "ready" && entry.renderedTranslations === 0;
-    const [label, action] = empty ? ["无译文", "没有可显示的译文，已保留原图"] :
-      busy ? ["处理中", "处理中，请稍候"] :
-      entry.phase === "failed" ? ["重试", "翻译失败，点击重试"] :
-      entry.state.showingTranslation ? ["原文", "显示原文"] :
-      ["译", entry.phase === "ready" ? "显示译文" : "翻译这张图片"];
+    const [state, label, action] = empty ? ["empty", "无译文", "没有可显示的译文，已保留原图"] :
+      busy ? ["busy", "处理中", "处理中，请稍候"] :
+      entry.phase === "failed" ? ["retry", "重试", "翻译失败，点击重试"] :
+      entry.state.showingTranslation ? ["original", "原文", "显示原文"] :
+      ["translate", "译", entry.phase === "ready" ? "显示译文" : "翻译这张图片"];
     if (button.disabled !== empty) button.disabled = empty;
     if (button.textContent !== label) button.textContent = label;
     // Position updates run on scroll. Avoid repeating accessibility announcements.
     if (button.title !== action) {
       button.title = action;
+      button.setAttribute("data-state", state);
       button.setAttribute("aria-label", action);
       button.setAttribute("aria-busy", String(busy));
+      button.ariaDisabled = String(busy || empty);
     }
     button.style.right = `${Math.max(6, width - rect.right + 6)}px`;
     button.style.top = `${Math.max(0, rect.top + 6)}px`;
+    if (this.cardBounds) {
+      const { x, y, width: w, height: h } = button.getBoundingClientRect();
+      button.style.visibility = overlapArea(this.cardBounds, { x, y, w, h }) ? "hidden" : "";
+    } else if (button.style.visibility) button.style.visibility = "";
   }
 
   button(entry: ImageEntry, onClick: () => void): HTMLButtonElement {
     this.mount();
     const button = document.createElement("button");
     button.type = "button"; button.className = "translate-button"; button.textContent = "译";
-    button.style.cssText = "position:fixed;min-width:30px;min-height:30px;pointer-events:auto;";
-    button.addEventListener("click", onClick);
+    // aria-disabled keeps the active control focused throughout a translation.
+    button.addEventListener("click", () => { if (button.ariaDisabled !== "true") onClick(); });
     this.root.append(button);
     const update = () => {
       if (!button.isConnected) { this.buttonUpdaters.delete(update); return false; }

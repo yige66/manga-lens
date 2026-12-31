@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { rememberFocus } from "../src/ui/focus.js";
 
 // Run the real options page listeners without a browser or access to stored credentials.
@@ -10,6 +11,12 @@ class Control extends EventTarget {
   checked = false;
   hidden = false;
   expired = false;
+  open = false;
+  attributes = new Map<string, string>();
+  setAttribute(key: string, value: string) { this.attributes.set(key, value); }
+  removeAttribute(key: string) { this.attributes.delete(key); }
+  showModal() { this.open = true; }
+  close() { this.open = false; this.dispatchEvent(new Event("close")); }
   focus = vi.fn();
   setSelectionRange = vi.fn();
   toggleAttribute(name: string, on: boolean) { if (name === "data-expired") this.expired = on; }
@@ -25,6 +32,9 @@ beforeEach(async () => {
   vi.resetModules();
   vi.useFakeTimers();
   fields.clear();
+  for (const id of ["addTerm", "cancelTerm", "termDialog", "termForm", "termFrom", "termTo", "termError"]) {
+    fields.set("#" + id, new Control());
+  }
   events = new EventTarget();
   store.mockReset().mockResolvedValue(undefined);
   vi.stubGlobal("window", { setTimeout, clearTimeout });
@@ -61,6 +71,101 @@ function keydown(options: Partial<KeyboardEvent>) {
   events.dispatchEvent(event);
   return event.defaultPrevented;
 }
+
+function submitTerm(from: string, to: string) {
+  field("#termFrom").value = from;
+  field("#termTo").value = to;
+  const submit = new Event("submit", { cancelable: true });
+  field("#termForm").dispatchEvent(submit);
+  expect(submit.defaultPrevented).toBe(true);
+}
+
+it("uses a named native dialog and form with labelled fields, inline feedback and keyboard submission", () => {
+  const html = readFileSync(new URL("../src/options/options.html", import.meta.url), "utf8");
+  expect(html).toMatch(/<button [^>]*id="addTerm"[^>]*aria-haspopup="dialog"[^>]*>添加<\/button>/);
+  expect(html).toMatch(/<dialog [^>]*aria-labelledby="termTitle"/);
+  expect(html).toContain('id="termTitle"');
+  for (const id of ["termFrom", "termTo"]) {
+    expect(html).toContain(`for="${id}"`);
+    expect(html).toMatch(new RegExp(`<input [^>]*id="${id}"[^>]*required`));
+  }
+  expect(html).toMatch(/id="termError"[^>]*role="alert"/);
+  expect(html).toMatch(/<button [^>]*type="submit"[^>]*>添加<\/button>/);
+});
+
+it("opens on the source, prevents a shortcut save behind the dialog, and restores focus on cancel or backdrop", () => {
+  const dialog = field("#termDialog");
+  const opener = field("#addTerm");
+  for (const close of [() => field("#cancelTerm").click(), () => dialog.click()]) {
+    opener.click();
+    expect(dialog.open).toBe(true);
+    expect(field("#termFrom").focus).toHaveBeenCalled();
+    expect(field("#termFrom").value).toBe("");
+    field("#termFrom").value = "Draft";
+    expect(keydown({ ctrlKey: true })).toBe(true);
+    close();
+    expect(dialog.open).toBe(false);
+    expect(opener.focus).toHaveBeenCalled();
+    expect(field("#glossary").value).toBe("A=甲");
+    expect(store).not.toHaveBeenCalled();
+  }
+});
+
+it.each([
+  [" ", "甲", "termFrom", /原文/],
+  ["B", "", "termTo", /译文/],
+  [" b=c ", "乙", "termFrom", /等号|=/],
+  [" a ", "重复", "termFrom", /已存在|重复/],
+  ["B", "多\n行", "termTo", /换行|一行/],
+  ["B", "长".repeat(257), "termTo", /256/]
+] as const)("keeps invalid terms in the dialog and focuses the field to fix (%#)", (from, to, id, hint) => {
+  field("#addTerm").click();
+  submitTerm(from, to);
+  expect(field("#termError").textContent).toMatch(hint);
+  expect(field("#" + id).attributes.get("aria-invalid")).toBe("true");
+  expect(field("#" + id).focus).toHaveBeenCalled();
+  expect(field("#termDialog").open).toBe(true);
+  expect(field("#glossary").value).toBe("A=甲");
+  expect(field("#termCount").textContent).toBe("1 组");
+  expect(store).not.toHaveBeenCalled();
+});
+
+it("appends one trimmed mapping to the unsaved text, preserves its warnings and persists on Save", () => {
+  editTerms("A=甲\ninvalid\na=重复\n");
+  field("#addTerm").click();
+  submitTerm("", "");
+  submitTerm(" B ", " 乙=别名 ");
+  expect(field("#termDialog").open).toBe(false);
+  expect(field("#glossary").value).toBe("A=甲\ninvalid\na=重复\nB=乙=别名");
+  expect(field("#termCount").textContent).toBe("2 组");
+  expect(field("#termHint").textContent).toContain("第 2 行");
+  expect(field("#status").textContent).toMatch(/已添加.*保存/);
+  expect(store).not.toHaveBeenCalled();
+  field("#save").click();
+  expect(store.mock.calls[0][0].glossary).toEqual([{ from: "A", to: "甲" }, { from: "B", to: "乙=别名" }]);
+});
+
+it("adjoins entries to a nonempty last line and refuses a duplicate of a newly added source", () => {
+  field("#addTerm").click();
+  submitTerm("Manga", "漫画");
+  field("#addTerm").click();
+  submitTerm("manga", "漫画书");
+  expect(field("#termError").textContent).toMatch(/已存在|重复/);
+  expect(field("#glossary").value).toBe("A=甲\nManga=漫画");
+  expect(field("#termCount").textContent).toBe("2 组");
+});
+
+it("counts only valid rows against the provider limit when appending", () => {
+  const draft = Array.from({ length: 255 }, (_, index) => `term${index}=词`).join("\n") + "\nterm1=重复\ninvalid";
+  editTerms(draft);
+  field("#addTerm").click();
+  submitTerm("last", "最后");
+  expect(field("#termCount").textContent).toBe("256 组");
+  field("#addTerm").click();
+  submitTerm("extra", "超额");
+  expect(field("#termError").textContent).toMatch(/256/);
+  expect(field("#glossary").value).toBe(draft + "\nlast=最后");
+});
 
 it("restores a temporarily disabled control only while focus is still lost", () => {
   vi.stubGlobal("HTMLElement", Control);

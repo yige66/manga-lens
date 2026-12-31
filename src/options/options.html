@@ -63,9 +63,17 @@
         </label>
         <input id="pageVisionFallback" type="checkbox" role="switch">
       </div>
-      <div>
-        <label for="targetLang">译文语言 <small>zh-CN 表示简体中文</small></label>
-        <input id="targetLang" spellcheck="false">
+      <div class="language-picker">
+        <label id="languageLabel" for="targetLang">译文语言 <small aria-hidden="true">可搜索</small></label>
+        <small id="sourceHint">原文自动识别</small>
+        <div class="language-field">
+          <input id="targetLang" role="combobox" aria-autocomplete="list" aria-expanded="false"
+            aria-controls="languageList" aria-describedby="languageName sourceHint languageHelp"
+            placeholder="搜索语言名称或代码" maxlength="64" autocomplete="off" spellcheck="false">
+          <span id="languageName"></span>
+          <ul id="languageList" role="listbox" aria-labelledby="languageLabel" tabindex="-1" hidden></ul>
+        </div>
+        <span id="languageHelp" hidden>输入中文名、英文名或语言代码。用上下键浏览，回车选择，Esc 取消。</span>
       </div>
     </section>
     <section aria-labelledby="terms">
@@ -74,6 +82,7 @@
         <div class="terms-heading">
           <label for="glossary">原文=译文 <small>每行一组</small></label>
           <span id="termCount"></span>
+          <button id="addTerm" type="button" aria-haspopup="dialog" aria-controls="termDialog">添加</button>
         </div>
         <textarea id="glossary" rows="4" aria-describedby="termCount termHint" spellcheck="false" placeholder="先生=老师"></textarea>
         <div class="term-feedback">
@@ -105,6 +114,25 @@
       <button id="save" class="primary" aria-keyshortcuts="Control+s Meta+s" title="保存（Ctrl+S / ⌘S）" disabled>保存</button>
     </footer>
   </main>
+  <dialog id="termDialog" aria-labelledby="termTitle" aria-describedby="termHelp" aria-modal="true">
+    <form id="termForm" novalidate>
+      <h2 id="termTitle">添加词条</h2>
+      <p id="termHelp">添加到自定义词表，保存设置后生效。</p>
+      <div>
+        <label for="termFrom">原文</label>
+        <input id="termFrom" required autofocus autocomplete="off" spellcheck="false" aria-describedby="termError" placeholder="例如 Moonlight">
+      </div>
+      <div>
+        <label for="termTo">译文</label>
+        <input id="termTo" required autocomplete="off" aria-describedby="termError" placeholder="例如 月光">
+      </div>
+      <p id="termError" role="alert"></p>
+      <div class="term-actions">
+        <button id="cancelTerm" type="button">取消</button>
+        <button class="primary" type="submit">添加</button>
+      </div>
+    </form>
+  </dialog>
   <script src="options.js"></script>
 </body>
 </html>

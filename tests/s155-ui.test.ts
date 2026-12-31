@@ -37,7 +37,12 @@ it("keeps keyboard, high contrast and reduced motion accommodations on the cut-p
   expect(css).toContain(":focus-visible");
   const reducedMotion = css.split("@media (prefers-reduced-motion: reduce)")[1];
   // A universal selector alone loses to both the button and switch animations.
-  expect(reducedMotion).toMatch(/button[^{}]*input\[role=switch\]::before[^{}]*input\[role=switch\]::after\s*\{[^}]*transition: none/);
+  expect(reducedMotion).toMatch(/input\[role=switch\]::before[^{}]*input\[role=switch\]::after\s*\{[^}]*transition: none/);
+  // Shared button transitions and displacement are opt-in only.
+  const controls = readFileSync(new URL("../src/ui/controls.css", import.meta.url), "utf8");
+  const [base, motion] = controls.split("@media (prefers-reduced-motion: no-preference)");
+  expect(base).not.toMatch(/transition:|animation:|translate:/);
+  expect(motion).toMatch(/button\s*\{[^}]*transition:/);
   expect(css).toContain("forced-colors: active");
   expect(css).toContain("clip-path: polygon(");
   for (const page of ["popup", "options"]) {
